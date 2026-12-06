@@ -1,0 +1,16 @@
+{
+  "self_host": "local",
+  "hosts": [
+    "local",
+    "workstation",
+    "dev-linux"
+  ],
+  "ssh_targets": {
+    "workstation": "workstation-ssh",
+    "dev-linux": "dev-linux"
+  },
+  "host_aliases": {
+    "my-macbook": "local"
+  },
+  "launchd_label": "io.github.agy-acct.keychain"
+}

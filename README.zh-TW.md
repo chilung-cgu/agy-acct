@@ -1,0 +1,204 @@
+# agy-acct
+
+**適用於 Antigravity CLI（`agy`）與 Antigravity 2.0 的跨主機多帳號管理與快速切換工具（macOS / Linux）。**
+
+[English](README.md) · **繁體中文**
+
+---
+
+## 為什麼需要 `agy-acct`？
+
+直接在 `agy` 內執行 `/logout` 登出會撤銷權杖，讓其他主機或裝置跟著被迫重登。`agy-acct` 會把官方登入取得的原生 OAuth 憑證安全備份在本機（`0600` 權限），讓你能在多組 Google 帳號之間快速切換 **Antigravity CLI（`agy`）** 與 **Antigravity 2.0**（macOS 桌面版與 Linux SSH 遠端 Hub），不會彼此踢下線。
+
+### 主要特色
+
+- **單機零設定即用**：不建立任何設定檔時，預設只管理目前本機（`local`）。
+- **彈性跨主機切換（`set`）**：可一鍵切換全部主機、指定幾台主機，或混搭不同帳號（如 `local=work dev-linux=personal`）。
+- **雙環境憑證對齊**：
+  - **macOS**：同步更新 Keychain（`service="gemini"`, `account="antigravity"`）、`antigravity-oauth-token` 與 `jetski-standalone-oauth-token`；遠端透過 SSH 切換另一台 Mac 時，會自動透過桌面 `Aqua` LaunchAgent 代理讀寫 Keychain，避開 SSH 下的 `User interaction is not allowed (rc=36)` 限制。
+  - **Linux**：同步寫入 `~/.gemini/antigravity-cli/antigravity-oauth-token` 與 `~/.gemini/jetski-standalone-oauth-token`，並安全停止屬於你本人 UID 的 `agy-hub-ssh` `language_server`，下次 SSH 重新連線即自動套用新帳號。
+- **不呼叫 `/logout` 的安全新增流程**：`agy-acct add <別名>` 會先暫時備份並清空本機暫存，啟動官方 `agy` 走瀏覽器 OAuth 登入，完成後自動存檔。
+- **提供完整 `--json` 輸出**：供第二階段 macOS 原生選單列 GUI 直接呼叫整合。
+
+---
+
+## 系統架構
+
+```mermaid
+flowchart LR
+    U["使用者 / GUI"] --> CLI["agy-acct CLI (Python 3.9+ 標準函式庫)"]
+    CLI -->|"本機或 SSH (BatchMode)"| MAC["macOS 主機"]
+    CLI -->|"SSH (BatchMode + stdin JSON)"| LIN["Linux 遠端主機"]
+
+    subgraph MAC ["macOS 主機"]
+        direction TB
+        AQUA["Aqua LaunchAgent (隨需觸發)"] --> KC["macOS Keychain (gemini/antigravity)"]
+        CLI_M["憑證檔 (0600)"]
+    end
+
+    subgraph LIN ["Linux 遠端主機"]
+        direction TB
+        F1["~/.gemini/antigravity-cli/antigravity-oauth-token"]
+        F2["~/.gemini/jetski-standalone-oauth-token"]
+        LS["優雅停止自己的 agy-hub-ssh language_server"]
+    end
+```
+
+---
+
+## 安裝方式
+
+### 環境需求
+
+- **Python 3.9 以上**（僅使用標準函式庫，完全免裝第三方套件；macOS 內建 `/usr/bin/python3` 即可執行）
+- 需要登入新帳號的主機上已安裝官方 `agy` CLI
+- 若要管理遠端主機，需已設定好 SSH 免密碼登入（`BatchMode=yes`）
+
+### 安裝 CLI
+
+```zsh
+git clone https://github.com/chilung-cgu/agy-acct.git
+cd agy-acct
+./scripts/install-cli.sh
+```
+
+若這台 Mac 之後會被另一台電腦透過 SSH 遠端讀寫 Keychain，可加上 `--setup-aqua`：
+
+```zsh
+./scripts/install-cli.sh --setup-aqua
+```
+
+---
+
+## 新手教學：如何安全取得 Auth 憑證（Onboarding）
+
+你**不需要**手動去翻系統檔案、也不需要從別的工具複製貼上 Token。所有帳號都直接由官方 `agy` 瀏覽器登入取得：
+
+1. **確認本機已有官方 `agy`**：執行 `agy --version` 確認可正常啟動。
+2. **執行新增指令**：
+   ```zsh
+   agy-acct add work
+   ```
+   工具會自動幫你完成三件事：
+   - 備份目前作用中的本機憑證（若中途按 Ctrl+C 取消或失敗會自動還原）。
+   - 只清理本機登入檔，**不呼叫 `/logout`**，避免其他設備被登出。
+   - 啟動官方 `agy`，引導你在瀏覽器點擊 Google 帳號完成原生授權。
+3. **登入完成後退出 `agy`**：看到 CLI 顯示登入成功後，連按兩次 `Ctrl+D` 或輸入 `/exit` 離開，憑證就會自動加密／`0600` 存檔。
+4. **確認結果**：
+   ```zsh
+   agy-acct list
+   ```
+   若有第二、第三組帳號，再執行 `agy-acct add personal` 依序登入即可。
+
+> 若目前本機已經登入好、或剛在 `Antigravity.app` 內重新驗證取得新 Token，只要執行 `agy-acct save`（或在 macOS 選單列 GUI 點擊 **Update Saved Token**），就會自動推斷帳號、更新儲存庫內的最新 Token 並重新對齊本機憑證。
+
+---
+
+## 多主機設定（選用）
+
+如果只在單台電腦使用，**不需要任何設定檔**。若想跨多台 Mac 與 Linux 主機切換：
+
+1. **執行設定精靈**（會自動掃描 `~/.ssh/config` 讓你挑選主機）：
+   ```zsh
+   agy-acct init
+   ```
+   設定檔會保存在 `~/.config/agy-acct/config.json`（權限 `0600`），格式可參考 [config.example.json](config.example.json)。
+
+2. **一鍵把 `agy-acct` 工具與已儲存帳號部署到遠端主機**：
+   ```zsh
+   agy-acct sync --with-script
+   ```
+   遠端若為 macOS，工具會自動幫它裝好 Aqua LaunchAgent（預設 label 為 `io.github.agy-acct.keychain`）。
+
+3. **隨時增刪或查詢主機清單**：
+   ```zsh
+   agy-acct hosts list
+   agy-acct hosts scan-ssh
+   agy-acct hosts add dev-linux --ssh-target dev-ssh
+   agy-acct hosts rm dev-linux
+   ```
+
+---
+
+## 常用指令速查
+
+| 指令 | 用途 | 範例 |
+| :--- | :--- | :--- |
+| `list` (`ls`) | 列出所有已儲存帳號、更新時間與啟用標記 | `agy-acct list` |
+| `status` | 檢查目前主機 Keychain / CLI / App2 憑證狀態 | `agy-acct status` |
+| `all-status` | 一次檢查所有已設定主機並顯示總覽表 | `agy-acct all-status` |
+| `use` | 只切換當前這台主機 | `agy-acct use work` |
+| `set` | 跨主機統一切換或各主機混搭切換 | `agy-acct set local=work dev=personal` |
+| `sync` | 同步帳號至遠端（預設依時間保留較新 token） | `agy-acct sync --with-script` |
+| `add` | 透過官方登入安全新增帳號（不呼叫 `/logout`） | `agy-acct add personal --restore-prev` |
+| `save` | 從目前作用中憑證儲存或更新已存 Token | `agy-acct save [work]` |
+| `rm` | 刪除已儲存的備份檔（不影響使用中的登入） | `agy-acct rm personal --all-hosts` |
+| `hosts` | 列出、增刪主機或掃描 `~/.ssh/config` | `agy-acct hosts list` |
+| `init` | 互動式產生 `~/.config/agy-acct/config.json` | `agy-acct init` |
+
+`set` 常用切法：
+
+```zsh
+# 切換全部已設定主機為同一帳號
+agy-acct set work
+
+# 只切換指定的幾台主機
+agy-acct set work --hosts local,dev-linux
+
+# 混搭不同帳號（沒寫到的主機保持原狀）
+agy-acct set local=work dev-linux=personal
+
+# 混搭幾台，其餘已設定主機套用 --default
+agy-acct set local=work --default personal
+```
+
+---
+
+## 安全守則與已知限制
+
+- **嚴禁將憑證與個人設定推進 Git**：OAuth `refresh_token` 存放在 `~/.gemini/antigravity-cli/accounts/`（目錄 `0700`、檔案 `0600`），主機清單在 `~/.config/agy-acct/config.json`（`0600`），請勿納入版本控制。
+- **不在命令列傳遞密鑰**：跨主機同步與寫入皆透過 `stdin` JSON 傳遞並以原子寫入保護。
+- **macOS `Antigravity.app` 需重開生效**：桌面版 `Antigravity.app` 會快取記憶體中的登入狀態，切換完成後 `agy` CLI 會立即生效，桌面版請按 `Cmd+Q` 完全關閉再重開（若加 `--restart-app` 也會在偵測到 AI 對話執行中時自動保護略過）。
+- **相依於官方本地憑證格式**：本工具仰賴 Antigravity 目前的 Keychain 與 JSON 憑證格式，若未來官方調整儲存機制需同步更新。
+
+---
+
+## macOS 選單列 GUI（`AgyAcct.app`）
+
+`macos/` 目錄提供原生 macOS 選單列介面，採用 **SwiftPM ＋ AppKit `NSStatusItem` ＋ 浮動半透明 `NSPanel` ＋ SwiftUI** 打造（無 Dock 圖示、不依賴 Electron）。
+
+- **展開或手動才重整**：不做背景 SSH 輪詢；若某台主機暫時連線失敗，畫面會保留上次已知帳號並顯示 `CACHED` 標記。
+- **官方 OAuth 安全新增**：點擊登入會在 Terminal 啟動 `agy-acct add <別名>`，不呼叫 `/logout`。
+- **免裝 Xcode 即可編譯**：只需 Apple Swift Command Line Tools（`xcode-select --install`）即可本機建置。
+
+### 本機編譯與啟動
+
+```zsh
+./scripts/build-app.sh
+open build/AgyAcct.app
+```
+
+若要放到 `/Applications` 長駐使用：
+
+```zsh
+cp -R build/AgyAcct.app /Applications/
+```
+
+> **關於簽章說明**：`scripts/build-app.sh` 會使用本機 ad-hoc 簽章（`codesign --sign -`）。因為公開 Repo 不附帶付費 Apple Developer 公證簽章，從原始碼在自己電腦編譯即可直接執行、不會觸發 Gatekeeper 封鎖。
+
+---
+
+## 測試與開發驗證
+
+所有 Python 與 Swift 測試皆在獨立暫存 `HOME` 隔離執行，**不會讀取也不會改動**你正式環境的 `~/.gemini`、`~/.config` 或 Keychain：
+
+```zsh
+python3 -m unittest discover -s tests -v
+cd macos && swift test
+# 若只裝 Command Line Tools（無 Xcode）且遇到 TestingMacros 找不到，可改執行：
+# swift test -Xswiftc -plugin-path -Xswiftc /Library/Developer/CommandLineTools/usr/lib/swift/host/plugins/testing
+```
+
+## 授權
+
+[MIT](LICENSE)

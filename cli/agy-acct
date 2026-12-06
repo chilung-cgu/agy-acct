@@ -1,0 +1,2208 @@
+#!/usr/bin/env python3
+"""
+agy-acct: Multi-account switcher for Antigravity CLI (agy) & Antigravity 2.0.
+
+Features:
+- Safe browser onboarding via official `agy` without calling `/logout`
+  (avoids revoking other sessions' refresh tokens)
+- Synchronizes macOS Keychain (including SSH-to-Mac via an Aqua LaunchAgent)
+  and Antigravity dual credential files (~/.gemini/antigravity-cli &
+  ~/.gemini/jetski-standalone-oauth-token)
+- Graceful Linux `agy-hub-ssh` language_server stop on credential switch
+- Zero-config single-host default, or multi-host management via
+  ~/.config/agy-acct/config.json (`agy-acct init` / `agy-acct hosts`)
+- JSON output on query/switch subcommands for native GUI integration
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import datetime as dt
+import fcntl
+import hashlib
+import json
+import os
+import platform
+import re
+import secrets
+import shlex
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+from typing import Any
+from xml.sax.saxutils import escape as xml_escape
+
+ACCOUNTS_DIR = Path.home() / ".gemini" / "antigravity-cli" / "accounts"
+META_FILE = ACCOUNTS_DIR / ".meta.json"
+SELF_HOST_FILE = ACCOUNTS_DIR / ".self_host"
+KC_LOCK_FILE = ACCOUNTS_DIR / ".kc.lock"
+KC_REQ_FILE = ACCOUNTS_DIR / ".kc_req.json"
+KC_RESP_FILE = ACCOUNTS_DIR / ".kc_resp.json"
+
+ACTIVE_TOKEN_FILE = Path.home() / ".gemini" / "antigravity-cli" / "antigravity-oauth-token"
+APP2_TOKEN_FILE = Path.home() / ".gemini" / "jetski-standalone-oauth-token"
+APP2_DAEMON_DIR = Path.home() / ".gemini" / "antigravity" / "daemon"
+APP2_STORAGE_FILE = Path.home() / "Library" / "Application Support" / "Antigravity" / "app_storage.json"
+
+DEFAULT_LAUNCHD_LABEL = "io.github.agy-acct.keychain"
+KEYCHAIN_SERVICE = "gemini"
+KEYCHAIN_ACCOUNT = "antigravity"
+KEYCHAIN_PREFIX = "go-keyring-base64:"
+APP2_MAC_BIN = "/Applications/Antigravity.app/Contents/MacOS/Antigravity"
+APP2_MAC_LS_BIN = "/Applications/Antigravity.app/Contents/Resources/bin/language_server"
+
+ALIAS_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+HOST_TOKEN_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+LABEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+
+
+class _NeedAquaError(RuntimeError):
+    """Direct security(1) requires interactive Aqua GUI session (rc=36)."""
+
+
+def is_macos() -> bool:
+    return platform.system() == "Darwin"
+
+
+def config_file_path() -> Path:
+    override = os.environ.get("AGY_ACCT_CONFIG", "").strip()
+    if override:
+        return Path(override).expanduser()
+    xdg = os.environ.get("XDG_CONFIG_HOME", "").strip()
+    base = Path(xdg).expanduser() if xdg else (Path.home() / ".config")
+    return base / "agy-acct" / "config.json"
+
+
+def default_config() -> dict[str, Any]:
+    return {
+        "self_host": "local",
+        "hosts": ["local"],
+        "ssh_targets": {},
+        "host_aliases": {},
+        "launchd_label": DEFAULT_LAUNCHD_LABEL,
+    }
+
+
+def load_config() -> dict[str, Any]:
+    cfg = default_config()
+    path = config_file_path()
+    if not path.exists():
+        return cfg
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return cfg
+    if not isinstance(raw, dict):
+        return cfg
+
+    if isinstance(raw.get("self_host"), str) and raw["self_host"].strip():
+        cfg["self_host"] = raw["self_host"].strip()
+    if isinstance(raw.get("hosts"), list) and raw["hosts"]:
+        cleaned_hosts: list[str] = []
+        for h in raw["hosts"]:
+            s = str(h).strip()
+            if s and s not in cleaned_hosts:
+                cleaned_hosts.append(s)
+        if cleaned_hosts:
+            cfg["hosts"] = cleaned_hosts
+    if isinstance(raw.get("ssh_targets"), dict):
+        cfg["ssh_targets"] = {
+            str(k).strip(): str(v).strip()
+            for k, v in raw["ssh_targets"].items()
+            if str(k).strip() and str(v).strip()
+        }
+    if isinstance(raw.get("host_aliases"), dict):
+        cfg["host_aliases"] = {
+            str(k).strip().lower(): str(v).strip()
+            for k, v in raw["host_aliases"].items()
+            if str(k).strip() and str(v).strip()
+        }
+    label = raw.get("launchd_label")
+    if isinstance(label, str) and LABEL_RE.match(label.strip()):
+        cfg["launchd_label"] = label.strip()
+    return cfg
+
+
+def save_config(cfg: dict[str, Any]) -> Path:
+    path = config_file_path()
+    write_secret_json(path, cfg)
+    return path
+
+
+def configured_launchd_label() -> str:
+    label = str(load_config().get("launchd_label") or DEFAULT_LAUNCHD_LABEL).strip()
+    return label if LABEL_RE.match(label) else DEFAULT_LAUNCHD_LABEL
+
+
+def launchd_kc_plist_path() -> Path:
+    return Path.home() / "Library" / "LaunchAgents" / f"{configured_launchd_label()}.plist"
+
+
+def normalize_host(name: str, cfg: dict[str, Any] | None = None) -> str:
+    raw = name.strip()
+    conf = cfg if cfg is not None else load_config()
+    aliases = conf.get("host_aliases") or {}
+    mapped = aliases.get(raw.lower())
+    if isinstance(mapped, str) and mapped.strip():
+        return mapped.strip()
+    for h in conf.get("hosts") or []:
+        if str(h).lower() == raw.lower():
+            return str(h)
+    return raw
+
+
+def validate_host_token(host: str, cfg: dict[str, Any] | None = None) -> str:
+    canon = normalize_host(host, cfg=cfg)
+    if not HOST_TOKEN_RE.match(canon) or canon in (".", ".."):
+        raise ValueError(f"Invalid host name {host!r} (allowed: letters, digits, '.', '_', '-')")
+    return canon
+
+
+def self_host() -> str:
+    """Return canonical name of the current machine from config.json or .self_host."""
+    cfg_path = config_file_path()
+    if cfg_path.exists():
+        conf = load_config()
+        val = str(conf.get("self_host") or "").strip()
+        if val:
+            return normalize_host(val, cfg=conf)
+    if SELF_HOST_FILE.exists():
+        try:
+            text = SELF_HOST_FILE.read_text(encoding="utf-8").strip()
+            if text:
+                return normalize_host(text.splitlines()[0])
+        except Exception:
+            pass
+    return "local"
+
+
+def ssh_target_for(host: str, cfg: dict[str, Any] | None = None) -> str:
+    conf = cfg if cfg is not None else load_config()
+    canon = validate_host_token(host, cfg=conf)
+    targets = conf.get("ssh_targets") or {}
+    mapped = targets.get(canon) or targets.get(host)
+    if isinstance(mapped, str) and mapped.strip():
+        target = mapped.strip()
+        if not HOST_TOKEN_RE.match(target):
+            raise ValueError(f"Invalid ssh_target {target!r} for host {canon!r}")
+        return target
+    return canon
+
+
+def load_hosts(cli_hosts: str | None) -> list[str]:
+    cfg = load_config()
+    if cli_hosts:
+        raw_list = [h.strip() for h in cli_hosts.split(",") if h.strip()]
+    else:
+        raw_list = [str(h) for h in (cfg.get("hosts") or ["local"]) if str(h).strip()]
+        if not raw_list:
+            raw_list = [self_host()]
+
+    hosts: list[str] = []
+    for item in raw_list:
+        canon = validate_host_token(item, cfg=cfg)
+        if canon not in hosts:
+            hosts.append(canon)
+    return hosts
+
+
+def parse_ssh_config_hosts(ssh_config_path: Path | None = None) -> list[str]:
+    """Scan ~/.ssh/config for concrete Host aliases (ignoring wildcards/negations)."""
+    path = ssh_config_path if ssh_config_path is not None else (Path.home() / ".ssh" / "config")
+    if not path.exists():
+        return []
+    discovered: list[str] = []
+    try:
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return []
+    for raw_line in lines:
+        line = raw_line.split("#", 1)[0].strip()
+        if not line:
+            continue
+        parts = line.split(None, 1)
+        if len(parts) != 2 or parts[0].lower() != "host":
+            continue
+        for token in parts[1].replace("=", " ").split():
+            if any(ch in token for ch in "*?!"):
+                continue
+            if HOST_TOKEN_RE.match(token) and token not in (".", "..") and token not in discovered:
+                discovered.append(token)
+    return discovered
+
+
+def agy_bin() -> str:
+    """Return executable path to official `agy` CLI binary."""
+    for candidate in (Path.home() / ".local" / "bin" / "agy", Path.home() / ".gemini" / "bin" / "agy"):
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return str(candidate)
+    found = shutil.which("agy")
+    if found:
+        return found
+    raise FileNotFoundError("Cannot find `agy` binary (checked ~/.local/bin/agy, ~/.gemini/bin/agy, and PATH)")
+
+
+def ensure_accounts_dir() -> None:
+    ACCOUNTS_DIR.mkdir(parents=True, exist_ok=True)
+    os.chmod(ACCOUNTS_DIR, 0o700)
+
+
+def write_secret_text(path: Path, text: str) -> None:
+    """Atomically write sensitive text file with 0600 permissions."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=".tmp-", dir=str(path.parent))
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+        os.replace(tmp_name, path)
+        os.chmod(path, 0o600)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def write_secret_json(path: Path, data: dict[str, Any]) -> None:
+    """Atomically write sensitive JSON file with 0600 permissions."""
+    write_secret_text(path, json.dumps(data, indent=2) + "\n")
+
+
+def load_meta() -> dict[str, dict[str, Any]]:
+    if not META_FILE.exists():
+        return {}
+    try:
+        data = json.loads(META_FILE.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def save_meta(meta: dict[str, dict[str, Any]]) -> None:
+    ensure_accounts_dir()
+    write_secret_json(META_FILE, meta)
+
+
+def token_hash(token_obj: dict[str, Any] | None) -> str:
+    if not token_obj:
+        return "-"
+    rt = (token_obj.get("token") or {}).get("refresh_token", "")
+    if not rt:
+        return "-"
+    return hashlib.sha256(rt.encode("utf-8")).hexdigest()[:10]
+
+
+def _is_ssh_session() -> bool:
+    return is_macos() and bool(os.environ.get("SSH_CONNECTION") or os.environ.get("SSH_TTY"))
+
+
+def _keychain_err_needs_aqua(rc: int, stderr: str) -> bool:
+    low = (stderr or "").lower()
+    return rc == 36 or "interaction is not allowed" in low
+
+
+def _decode_keychain_raw(raw: str) -> dict[str, Any] | None:
+    text = raw.strip()
+    if not text:
+        return None
+    if text.startswith(KEYCHAIN_PREFIX):
+        text = base64.b64decode(text[len(KEYCHAIN_PREFIX) :]).decode("utf-8")
+    obj = json.loads(text)
+    return obj if isinstance(obj, dict) else None
+
+
+def _launchd_kc_plist_content(label: str | None = None) -> str:
+    lbl = label or configured_launchd_label()
+    py_bin = "/usr/bin/python3" if os.path.exists("/usr/bin/python3") else sys.executable
+    script_path = str(Path(__file__).resolve())
+    return (
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" '
+        '"http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n'
+        '<plist version="1.0">\n'
+        "<dict>\n"
+        "  <key>Label</key>\n"
+        f"  <string>{xml_escape(lbl)}</string>\n"
+        "  <key>ProgramArguments</key>\n"
+        "  <array>\n"
+        f"    <string>{xml_escape(py_bin)}</string>\n"
+        f"    <string>{xml_escape(script_path)}</string>\n"
+        "    <string>_kc-apply</string>\n"
+        "  </array>\n"
+        "  <key>LimitLoadToSessionType</key>\n"
+        "  <string>Aqua</string>\n"
+        "  <key>ProcessType</key>\n"
+        "  <string>Interactive</string>\n"
+        "  <key>ThrottleInterval</key>\n"
+        "  <integer>0</integer>\n"
+        "</dict>\n"
+        "</plist>\n"
+    )
+
+
+def ensure_aqua_agent() -> str:
+    """Install/load the Aqua LaunchAgent so SSH commands can access macOS Keychain."""
+    if not is_macos():
+        return ""
+    label = configured_launchd_label()
+    plist_path = launchd_kc_plist_path()
+    plist_path.parent.mkdir(parents=True, exist_ok=True)
+    desired = _launchd_kc_plist_content(label=label)
+    changed = True
+    if plist_path.exists():
+        try:
+            changed = plist_path.read_text(encoding="utf-8") != desired
+        except Exception:
+            changed = True
+    if changed:
+        plist_path.write_text(desired, encoding="utf-8")
+        os.chmod(plist_path, 0o644)
+
+    domain = f"gui/{os.getuid()}"
+    target = f"{domain}/{label}"
+    loaded = subprocess.run(["launchctl", "print", target], text=True, capture_output=True).returncode == 0
+    if changed and loaded:
+        subprocess.run(["launchctl", "bootout", target], text=True, capture_output=True)
+        loaded = False
+    if not loaded:
+        proc = subprocess.run(["launchctl", "bootstrap", domain, str(plist_path)], text=True, capture_output=True)
+        if proc.returncode != 0:
+            err = (proc.stderr or proc.stdout).strip()
+            raise RuntimeError(f"Failed to load Aqua LaunchAgent ({target}); ensure desktop session is logged in: {err}")
+    return label
+
+
+def _kc_via_aqua(req: dict[str, Any], timeout: float = 8.0) -> dict[str, Any]:
+    """Proxy macOS Keychain operations through the Aqua GUI session without CLI secret args."""
+    ensure_accounts_dir()
+    KC_LOCK_FILE.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(KC_LOCK_FILE, os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        label = ensure_aqua_agent()
+        for f in (KC_REQ_FILE, KC_RESP_FILE):
+            try:
+                f.unlink()
+            except FileNotFoundError:
+                pass
+
+        nonce = secrets.token_hex(12)
+        payload = dict(req)
+        payload["nonce"] = nonce
+        write_secret_json(KC_REQ_FILE, payload)
+
+        target = f"gui/{os.getuid()}/{label}"
+        kproc = subprocess.run(["launchctl", "kickstart", "-k", target], text=True, capture_output=True)
+        if kproc.returncode != 0:
+            err = (kproc.stderr or kproc.stdout).strip()
+            raise RuntimeError(f"Failed to trigger Aqua LaunchAgent ({target}): {err}")
+
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if KC_RESP_FILE.exists():
+                try:
+                    resp = json.loads(KC_RESP_FILE.read_text(encoding="utf-8"))
+                except Exception:
+                    resp = None
+                if isinstance(resp, dict) and resp.get("nonce") == nonce:
+                    return resp
+            time.sleep(0.05)
+        raise RuntimeError(f"Timed out waiting for Aqua Keychain helper ({timeout}s)")
+    finally:
+        for f in (KC_REQ_FILE, KC_RESP_FILE):
+            try:
+                f.unlink()
+            except FileNotFoundError:
+                pass
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+
+
+def _read_keychain_direct() -> tuple[str | None, int, str]:
+    proc = subprocess.run(
+        ["/usr/bin/security", "find-generic-password", "-s", KEYCHAIN_SERVICE, "-a", KEYCHAIN_ACCOUNT, "-w"],
+        text=True,
+        capture_output=True,
+    )
+    if proc.returncode != 0:
+        return None, proc.returncode, proc.stderr.strip()
+    return proc.stdout.strip(), 0, ""
+
+
+def read_keychain_with_status() -> tuple[dict[str, Any] | None, str | None]:
+    """Read macOS Keychain credential and distinguish missing item vs access/session errors."""
+    if not is_macos():
+        return None, None
+    in_aqua = os.environ.get("AGY_ACCT_IN_AQUA") == "1"
+    if not in_aqua and _is_ssh_session():
+        try:
+            resp = _kc_via_aqua({"op": "read"})
+        except Exception as exc:
+            return None, str(exc)
+        if not resp.get("ok"):
+            return None, str(resp.get("err") or "Aqua Keychain read failed")
+        if not resp.get("found"):
+            return None, None
+        try:
+            return _decode_keychain_raw(str(resp.get("raw") or "")), None
+        except Exception as exc:
+            return None, f"Failed to decode Keychain JSON: {exc}"
+
+    raw, rc, err = _read_keychain_direct()
+    if rc == 0 and raw is not None:
+        try:
+            return _decode_keychain_raw(raw), None
+        except Exception as exc:
+            return None, f"Failed to decode Keychain JSON: {exc}"
+    if rc == 44:
+        return None, None
+    if not in_aqua and _keychain_err_needs_aqua(rc, err):
+        try:
+            resp = _kc_via_aqua({"op": "read"})
+        except Exception as exc:
+            return None, str(exc)
+        if not resp.get("ok"):
+            return None, str(resp.get("err") or "Aqua Keychain read failed")
+        if not resp.get("found"):
+            return None, None
+        try:
+            return _decode_keychain_raw(str(resp.get("raw") or "")), None
+        except Exception as exc:
+            return None, f"Failed to decode Keychain JSON: {exc}"
+    return None, err or f"security failed (rc={rc})"
+
+
+def read_keychain_credential() -> dict[str, Any] | None:
+    cred, _ = read_keychain_with_status()
+    return cred
+
+
+def read_token_file(path: Path = ACTIVE_TOKEN_FILE) -> dict[str, Any] | None:
+    if not path.exists():
+        return None
+    try:
+        obj = json.loads(path.read_text(encoding="utf-8"))
+        return obj if isinstance(obj, dict) else None
+    except Exception:
+        return None
+
+
+def infer_credential_email(
+    cred: dict[str, Any] | None,
+    *,
+    fallback_email: str | None = None,
+    saved_rows: list[tuple[str, dict[str, Any], dict[str, Any]]] | None = None,
+) -> str | None:
+    """Resolve account email when Antigravity Desktop omits `id_token_email` from Keychain."""
+    if not cred:
+        return None
+    direct = cred.get("id_token_email")
+    if isinstance(direct, str) and direct.strip():
+        return direct.strip()
+    if token_hash(cred) == "-":
+        return None
+    rhash = token_hash(cred)
+    rows = saved_rows if saved_rows is not None else list_saved_accounts()
+    for _, obj, _ in rows:
+        if token_hash(obj) == rhash:
+            em = str(obj.get("id_token_email") or "").strip()
+            if em:
+                return em
+    if is_macos():
+        ui_last = read_macos_app2_last_user()
+        if ui_last and ui_last.strip():
+            return ui_last.strip()
+    if isinstance(fallback_email, str) and fallback_email.strip():
+        return fallback_email.strip()
+    return None
+
+
+def _with_inferred_email(
+    cred: dict[str, Any] | None,
+    *,
+    fallback_email: str | None = None,
+    saved_rows: list[tuple[str, dict[str, Any], dict[str, Any]]] | None = None,
+) -> dict[str, Any] | None:
+    if not cred:
+        return None
+    if str(cred.get("id_token_email") or "").strip():
+        return cred
+    inferred = infer_credential_email(cred, fallback_email=fallback_email, saved_rows=saved_rows)
+    if not inferred:
+        return cred
+    enriched = dict(cred)
+    enriched["id_token_email"] = inferred
+    return enriched
+
+
+def read_active_credential() -> dict[str, Any] | None:
+    if is_macos():
+        kc = read_keychain_credential()
+        tf = read_token_file(ACTIVE_TOKEN_FILE)
+        app2 = read_token_file(APP2_TOKEN_FILE)
+        raw = kc or tf or app2
+        fb = (tf or {}).get("id_token_email") or (app2 or {}).get("id_token_email")
+        return _with_inferred_email(raw, fallback_email=str(fb) if fb else None)
+    raw = read_token_file(ACTIVE_TOKEN_FILE) or read_token_file(APP2_TOKEN_FILE)
+    return _with_inferred_email(raw)
+
+
+def _trusted_agy_binaries() -> list[str]:
+    candidates = [
+        "/usr/bin/security",
+        APP2_MAC_BIN,
+        APP2_MAC_LS_BIN,
+        str(Path.home() / ".local" / "bin" / "agy"),
+        str(Path.home() / ".gemini" / "bin" / "agy"),
+    ]
+    seen: list[str] = []
+    for item in candidates:
+        if item not in seen and os.path.exists(item):
+            seen.append(item)
+    return seen
+
+
+def _write_keychain_direct(payload: dict[str, Any]) -> None:
+    compact = json.dumps(payload, separators=(",", ":"))
+    encoded = KEYCHAIN_PREFIX + base64.b64encode(compact.encode("utf-8")).decode("ascii")
+
+    exists_proc = subprocess.run(
+        ["/usr/bin/security", "find-generic-password", "-s", KEYCHAIN_SERVICE, "-a", KEYCHAIN_ACCOUNT],
+        text=True,
+        capture_output=True,
+    )
+    if _keychain_err_needs_aqua(exists_proc.returncode, exists_proc.stderr):
+        raise _NeedAquaError(exists_proc.stderr.strip())
+
+    # Feed via stdin (`security -i`) so secret never appears in process args.
+    if exists_proc.returncode == 0:
+        cmd = f'add-generic-password -U -s "{KEYCHAIN_SERVICE}" -a "{KEYCHAIN_ACCOUNT}" -w "{encoded}"\n'
+    else:
+        trust_flags = " ".join(f'-T "{p}"' for p in _trusted_agy_binaries())
+        cmd = f'add-generic-password -s "{KEYCHAIN_SERVICE}" -a "{KEYCHAIN_ACCOUNT}" {trust_flags} -w "{encoded}"\n'
+
+    proc = subprocess.run(["/usr/bin/security", "-i"], input=cmd, text=True, capture_output=True)
+    if _keychain_err_needs_aqua(proc.returncode, proc.stderr):
+        raise _NeedAquaError(proc.stderr.strip())
+    if proc.returncode != 0:
+        raise RuntimeError(f"Failed writing macOS Keychain: {proc.stderr.strip() or f'rc={proc.returncode}'}")
+
+
+def write_keychain_credential(payload: dict[str, Any]) -> None:
+    in_aqua = os.environ.get("AGY_ACCT_IN_AQUA") == "1"
+    if not in_aqua and _is_ssh_session():
+        resp = _kc_via_aqua({"op": "write", "payload": payload})
+        if not resp.get("ok"):
+            raise RuntimeError(str(resp.get("err") or "Failed writing Keychain via Aqua"))
+        return
+    try:
+        _write_keychain_direct(payload)
+    except _NeedAquaError:
+        if in_aqua:
+            raise
+        resp = _kc_via_aqua({"op": "write", "payload": payload})
+        if not resp.get("ok"):
+            raise RuntimeError(str(resp.get("err") or "Failed writing Keychain via Aqua"))
+
+
+def _delete_keychain_direct() -> None:
+    for _ in range(3):
+        proc = subprocess.run(
+            ["/usr/bin/security", "delete-generic-password", "-s", KEYCHAIN_SERVICE, "-a", KEYCHAIN_ACCOUNT],
+            text=True,
+            capture_output=True,
+        )
+        if _keychain_err_needs_aqua(proc.returncode, proc.stderr):
+            raise _NeedAquaError(proc.stderr.strip())
+        if proc.returncode != 0:
+            break
+
+
+def delete_keychain_credential() -> None:
+    if not is_macos():
+        return
+    in_aqua = os.environ.get("AGY_ACCT_IN_AQUA") == "1"
+    if not in_aqua and _is_ssh_session():
+        resp = _kc_via_aqua({"op": "delete"})
+        if not resp.get("ok"):
+            raise RuntimeError(str(resp.get("err") or "Failed deleting Keychain via Aqua"))
+        return
+    try:
+        _delete_keychain_direct()
+    except _NeedAquaError:
+        if in_aqua:
+            raise
+        resp = _kc_via_aqua({"op": "delete"})
+        if not resp.get("ok"):
+            raise RuntimeError(str(resp.get("err") or "Failed deleting Keychain via Aqua"))
+
+
+def _cmd_internal_kc_apply(_args: argparse.Namespace) -> int:
+    """Internal helper executed inside macOS Aqua session for Keychain access."""
+    os.environ["AGY_ACCT_IN_AQUA"] = "1"
+    nonce = ""
+    try:
+        req = json.loads(KC_REQ_FILE.read_text(encoding="utf-8"))
+        nonce = str(req.get("nonce") or "")
+        op = req.get("op")
+        if op == "read":
+            raw, rc, err = _read_keychain_direct()
+            ok = rc in (0, 44)
+            resp = {"nonce": nonce, "ok": ok, "found": rc == 0, "raw": raw, "rc": rc, "err": err}
+        elif op == "write":
+            _write_keychain_direct(req["payload"])
+            resp = {"nonce": nonce, "ok": True}
+        elif op == "delete":
+            _delete_keychain_direct()
+            resp = {"nonce": nonce, "ok": True}
+        else:
+            resp = {"nonce": nonce, "ok": False, "err": f"unknown op: {op!r}"}
+    except Exception as exc:
+        resp = {"nonce": nonce, "ok": False, "err": str(exc)}
+    write_secret_json(KC_RESP_FILE, resp)
+    return 0
+
+
+def _cmd_internal_setup_aqua(_args: argparse.Namespace) -> int:
+    """Internal helper to bootstrap/refresh Aqua LaunchAgent on macOS."""
+    label = ensure_aqua_agent()
+    print(f"[{self_host()}] Aqua LaunchAgent ready ({label})")
+    return 0
+
+
+def write_active_credential(token_obj: dict[str, Any]) -> None:
+    """Write active credentials for both agy CLI and Antigravity 2.0."""
+    clean = {k: v for k, v in token_obj.items() if k != "writer_id"}
+    payload = dict(clean)
+    payload["writer_id"] = secrets.token_urlsafe(16)
+    compact = json.dumps(payload, separators=(",", ":"))
+
+    if is_macos():
+        write_keychain_credential(payload)
+        write_secret_text(ACTIVE_TOKEN_FILE, compact)
+        write_secret_json(APP2_TOKEN_FILE, payload)
+        return
+
+    write_secret_json(ACTIVE_TOKEN_FILE, clean)
+    write_secret_json(APP2_TOKEN_FILE, payload)
+
+
+def delete_active_credential_only_local() -> None:
+    """Remove local credential stores without calling /logout so other sessions stay valid."""
+    delete_keychain_credential()
+    for path in (ACTIVE_TOKEN_FILE, APP2_TOKEN_FILE):
+        if path.exists():
+            path.unlink()
+
+
+def _ancestor_pids() -> set[int]:
+    ancestors: set[int] = set()
+    cur = os.getpid()
+    seen: set[int] = set()
+    while cur > 1 and cur not in seen:
+        seen.add(cur)
+        ancestors.add(cur)
+        ppid = 0
+        if not is_macos():
+            try:
+                stat_txt = Path(f"/proc/{cur}/stat").read_text(encoding="utf-8", errors="replace")
+                rparen = stat_txt.rfind(")")
+                if rparen != -1:
+                    rest = stat_txt[rparen + 2 :].split()
+                    if len(rest) >= 2:
+                        ppid = int(rest[1])
+            except Exception:
+                break
+        else:
+            proc = subprocess.run(["ps", "-o", "ppid=", "-p", str(cur)], text=True, capture_output=True)
+            try:
+                ppid = int(proc.stdout.strip())
+            except Exception:
+                break
+        cur = ppid
+    return ancestors
+
+
+def _process_uses_antigravity_app() -> bool:
+    if os.environ.get("ANTIGRAVITY_AGENT") == "1":
+        return True
+    if not is_macos():
+        return False
+    for pid in _ancestor_pids():
+        proc = subprocess.run(["ps", "-o", "args=", "-p", str(pid)], text=True, capture_output=True)
+        if "/Applications/Antigravity.app/" in (proc.stdout or ""):
+            return True
+    return False
+
+
+def find_macos_antigravity_pids() -> list[int]:
+    if not is_macos():
+        return []
+    proc = subprocess.run(["ps", "-eo", "pid=,args="], text=True, capture_output=True)
+    if proc.returncode != 0:
+        return []
+    pids: list[int] = []
+    for line in proc.stdout.splitlines():
+        parts = line.strip().split(None, 1)
+        if len(parts) != 2:
+            continue
+        try:
+            pid = int(parts[0])
+        except ValueError:
+            continue
+        cmd = parts[1].strip()
+        if cmd == APP2_MAC_BIN or cmd.startswith(f"{APP2_MAC_BIN} "):
+            pids.append(pid)
+    return pids
+
+
+def read_macos_app2_last_user() -> str | None:
+    if not is_macos() or not APP2_STORAGE_FILE.exists():
+        return None
+    try:
+        data = json.loads(APP2_STORAGE_FILE.read_text(encoding="utf-8"))
+        val = data.get("agy.onboarding.lastLoginUsername")
+        return str(val) if val else None
+    except Exception:
+        return None
+
+
+def restart_macos_antigravity_app(timeout: float = 8.0) -> str:
+    """Quit and reopen Antigravity.app cleanly (skipped when inside an AI agent session)."""
+    if _process_uses_antigravity_app():
+        return "skipped-active-agent"
+    pids = find_macos_antigravity_pids()
+    if not pids:
+        return "not-running"
+    subprocess.run(["osascript", "-e", 'tell application "Antigravity" to quit'], text=True, capture_output=True)
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if not find_macos_antigravity_pids():
+            break
+        time.sleep(0.25)
+    subprocess.run(["open", "-a", "/Applications/Antigravity.app"], check=True, text=True, capture_output=True)
+    return "restarted"
+
+
+def find_linux_ssh_ls() -> list[tuple[int, Path]]:
+    """Find current user's Antigravity 2.0 SSH Hub language_server processes."""
+    if is_macos() or not APP2_DAEMON_DIR.is_dir():
+        return []
+    uid = os.getuid()
+    ancestors = _ancestor_pids()
+    found: list[tuple[int, Path]] = []
+    seen_pids: set[int] = set()
+    for path in sorted(APP2_DAEMON_DIR.glob("ls_*.json")):
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            pid = int(data.get("pid") or 0)
+        except Exception:
+            continue
+        if pid <= 1 or pid == os.getpid() or pid in ancestors or pid in seen_pids:
+            continue
+        proc_dir = Path(f"/proc/{pid}")
+        try:
+            if proc_dir.stat().st_uid != uid:
+                continue
+            raw_cmd = (proc_dir / "cmdline").read_bytes()
+        except OSError:
+            continue
+        args = [a.decode("utf-8", errors="replace") for a in raw_cmd.split(b"\x00") if a]
+        if not args or os.path.basename(args[0]) != "language_server":
+            continue
+        has_hub_ws = "--workspace_id=agy-hub-ssh" in args or any(
+            args[i] == "--workspace_id" and args[i + 1] == "agy-hub-ssh" for i in range(len(args) - 1)
+        )
+        if not has_hub_ws:
+            continue
+        seen_pids.add(pid)
+        found.append((pid, path))
+    return found
+
+
+def _pid_alive_not_zombie(pid: int) -> bool:
+    proc_dir = Path(f"/proc/{pid}")
+    if not proc_dir.exists():
+        return False
+    try:
+        stat_txt = (proc_dir / "stat").read_text(encoding="utf-8", errors="replace")
+        rparen = stat_txt.rfind(")")
+        if rparen != -1:
+            state = stat_txt[rparen + 2 :].split()[0]
+            if state == "Z":
+                return False
+    except OSError:
+        return False
+    return True
+
+
+def stop_linux_ssh_ls(timeout: float = 6.0) -> tuple[list[int], list[int]]:
+    """Gracefully stop own agy-hub-ssh language_server processes."""
+    targets = find_linux_ssh_ls()
+    if not targets:
+        return [], []
+    pids: list[int] = []
+    for pid, _ in targets:
+        try:
+            os.kill(pid, signal.SIGTERM)
+            pids.append(pid)
+        except ProcessLookupError:
+            pass
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        still = [p for p in pids if _pid_alive_not_zombie(p)]
+        if not still:
+            return pids, []
+        time.sleep(0.15)
+    still = [p for p in pids if _pid_alive_not_zombie(p)]
+    stopped = [p for p in pids if p not in still]
+    return stopped, still
+
+
+def validate_alias(alias: str) -> str:
+    if not ALIAS_RE.match(alias) or alias in (".", ".."):
+        raise ValueError(f"Invalid alias {alias!r} (allowed: letters, digits, '.', '_', '-')")
+    return alias
+
+
+def list_saved_accounts() -> list[tuple[str, dict[str, Any], dict[str, Any]]]:
+    ensure_accounts_dir()
+    meta = load_meta()
+    rows: list[tuple[str, dict[str, Any], dict[str, Any]]] = []
+    for path in sorted(ACCOUNTS_DIR.glob("*.json")):
+        if path.name.startswith(".") or path.name in ("hosts.json", "peers.json"):
+            continue
+        try:
+            obj = json.loads(path.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        alias = path.stem
+        rows.append((alias, obj, meta.get(alias, {})))
+    return rows
+
+
+def resolve_account(query: str) -> tuple[str, dict[str, Any], dict[str, Any]]:
+    rows = list_saved_accounts()
+    if not rows:
+        raise KeyError(f"No saved accounts found ({ACCOUNTS_DIR}). Run `agy-acct add <alias>` first.")
+
+    q = query.strip().lower()
+    for alias, obj, m in rows:
+        if alias.lower() == q:
+            return alias, obj, m
+    for alias, obj, m in rows:
+        if str(obj.get("id_token_email", "")).lower() == q:
+            return alias, obj, m
+    prefix_hits = [
+        r for r in rows
+        if r[0].lower().startswith(q) or str(r[1].get("id_token_email", "")).lower().startswith(q)
+    ]
+    if len(prefix_hits) == 1:
+        return prefix_hits[0]
+    if len(prefix_hits) > 1:
+        names = ", ".join(f"{r[0]}({r[1].get('id_token_email')})" for r in prefix_hits)
+        raise KeyError(f"Ambiguous query {query!r}; matches: {names}")
+
+    sub_hits = [
+        r for r in rows
+        if q in r[0].lower() or q in str(r[1].get("id_token_email", "")).lower()
+    ]
+    if len(sub_hits) == 1:
+        return sub_hits[0]
+    if len(sub_hits) > 1:
+        names = ", ".join(f"{r[0]}({r[1].get('id_token_email')})" for r in sub_hits)
+        raise KeyError(f"Ambiguous query {query!r}; matches: {names}")
+
+    raise KeyError(f"Account {query!r} not found; run `agy-acct list` to inspect saved accounts.")
+
+
+def resolve_exact_account(query: str) -> tuple[str, dict[str, Any], dict[str, Any]]:
+    """Require exact alias or email match (used for destructive removal)."""
+    rows = list_saved_accounts()
+    if not rows:
+        raise KeyError(f"No saved accounts found ({ACCOUNTS_DIR}).")
+    q = query.strip().lower()
+    for alias, obj, m in rows:
+        if alias.lower() == q:
+            return alias, obj, m
+    for alias, obj, m in rows:
+        if str(obj.get("id_token_email", "")).lower() == q:
+            return alias, obj, m
+    raise KeyError(f"No exact match for {query!r} (enter full alias or email to remove).")
+
+
+def _parse_iso_dt(raw: Any) -> dt.datetime | None:
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    s = raw.strip()
+    if s.endswith("Z"):
+        s = s[:-1] + "+00:00"
+    try:
+        parsed = dt.datetime.fromisoformat(s)
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=dt.timezone.utc)
+        return parsed
+    except Exception:
+        return None
+
+
+def _resolve_updated_iso(meta_entry: dict[str, Any], path: Path | None = None) -> str | None:
+    parsed = _parse_iso_dt(meta_entry.get("updated_at") if isinstance(meta_entry, dict) else None)
+    if parsed is not None:
+        return parsed.astimezone(dt.timezone.utc).isoformat()
+    if path is not None and path.exists():
+        return dt.datetime.fromtimestamp(path.stat().st_mtime, tz=dt.timezone.utc).isoformat()
+    return None
+
+
+def _format_updated_at(meta_entry: dict[str, Any], path: Path | None = None) -> str:
+    parsed = _parse_iso_dt(meta_entry.get("updated_at") if isinstance(meta_entry, dict) else None)
+    if parsed is not None:
+        return parsed.astimezone().strftime("%Y-%m-%d %H:%M")
+    if path is not None and path.exists():
+        return dt.datetime.fromtimestamp(path.stat().st_mtime).strftime("%Y-%m-%d %H:%M")
+    return "-"
+
+
+def cmd_list(args: argparse.Namespace) -> int:
+    rows = list_saved_accounts()
+    active = read_active_credential()
+    active_email = str((active or {}).get("id_token_email", "")).lower()
+    active_hash = token_hash(active)
+
+    items: list[dict[str, Any]] = []
+    for alias, obj, m in rows:
+        email = str(obj.get("id_token_email", ""))
+        rhash = token_hash(obj)
+        src_path = ACCOUNTS_DIR / f"{alias}.json"
+        updated_iso = _resolve_updated_iso(m, src_path)
+        updated_disp = _format_updated_at(m, src_path)
+        same_email = bool(active_email) and email.lower() == active_email
+        exact = same_email and (rhash == active_hash)
+        items.append({
+            "alias": alias,
+            "email": email,
+            "updated_at": updated_iso,
+            "updated_display": updated_disp,
+            "rt_hash": rhash,
+            "active": same_email,
+            "active_exact": exact,
+        })
+
+    if getattr(args, "json", False):
+        print(json.dumps(items, ensure_ascii=False, indent=2))
+        return 0
+
+    if not items:
+        print(f"No saved accounts ({ACCOUNTS_DIR}). Run `agy-acct add <alias>` to sign in and save one.")
+        return 0
+
+    print(f"{'':2s} {'ALIAS':20s} {'EMAIL':30s} {'UPDATED':16s} {'RT_HASH'}")
+    for item in items:
+        mark = "*" if item["active_exact"] else ("~" if item["active"] else " ")
+        print(f"{mark:2s} {item['alias']:20s} {item['email']:30s} {item['updated_display']:16s} {item['rt_hash']}")
+    return 0
+
+
+def _compare_token_pair(
+    left_label: str,
+    left: dict[str, Any] | None,
+    right_label: str,
+    right: dict[str, Any] | None,
+    warnings: list[str],
+    notes: list[str],
+) -> None:
+    if not left or not right:
+        return
+    left_email = str(left.get("id_token_email") or "").strip()
+    right_email = str(right.get("id_token_email") or "").strip()
+    left_hash = token_hash(left)
+    right_hash = token_hash(right)
+    left_disp = left_email or "unknown email"
+    right_disp = right_email or "unknown email"
+    if not left_email or not right_email:
+        if left_hash != right_hash:
+            warnings.append(f"{left_label} ({left_disp}, {left_hash}) differs from {right_label} ({right_disp}, {right_hash})")
+        return
+    if left_email.lower() != right_email.lower():
+        warnings.append(f"{left_label} ({left_disp}, {left_hash}) differs from {right_label} ({right_disp}, {right_hash})")
+    elif left_hash != right_hash:
+        notes.append(f"{left_label} ({left_hash}) and {right_label} ({right_hash}) both use {left_email} with different refresh_token")
+
+
+def collect_status_data() -> dict[str, Any]:
+    host = self_host()
+    hostname_short = socket.gethostname().split(".")[0] or host
+    saved_rows = list_saved_accounts()
+    tf = read_token_file(ACTIVE_TOKEN_FILE)
+    app2_tf = read_token_file(APP2_TOKEN_FILE)
+    tf_email = (tf or {}).get("id_token_email")
+    app2_email = (app2_tf or {}).get("id_token_email")
+
+    warnings: list[str] = []
+    notes: list[str] = []
+    kc: dict[str, Any] | None = None
+    kc_err: str | None = None
+    if is_macos():
+        kc, kc_err = read_keychain_with_status()
+        if kc_err:
+            warnings.append(f"Unable to read macOS Keychain: {kc_err}")
+        kc = _with_inferred_email(kc, fallback_email=str(tf_email or app2_email or "") or None, saved_rows=saved_rows)
+
+    active = (kc or tf or app2_tf) if is_macos() else (tf or app2_tf)
+    active = _with_inferred_email(active, fallback_email=str(tf_email or app2_email or "") or None, saved_rows=saved_rows)
+    active_email = (active or {}).get("id_token_email")
+    active_hash = token_hash(active)
+
+    ui_last: str | None = None
+    app_pids: list[int] = []
+    if is_macos():
+        _compare_token_pair("macOS Keychain", kc, "antigravity-oauth-token", tf, warnings, notes)
+        _compare_token_pair("macOS Keychain", kc, "jetski-standalone-oauth-token", app2_tf, warnings, notes)
+        ui_last = read_macos_app2_last_user()
+        app_pids = find_macos_antigravity_pids()
+        if app_pids and ui_last and active_email and ui_last.lower() != str(active_email).lower():
+            notes.append(
+                f"Antigravity.app is running as {ui_last} (PID: {','.join(map(str, app_pids))}); "
+                f"reopen with Cmd+Q to switch UI to {active_email}"
+            )
+        app2_runtime = f"UI={ui_last or '-'}; running_pids={app_pids or 'none'}"
+    else:
+        _compare_token_pair("antigravity-oauth-token", tf, "jetski-standalone-oauth-token", app2_tf, warnings, notes)
+        ls_list = find_linux_ssh_ls()
+        app_pids = [pid for pid, _ in ls_list]
+        app2_runtime = f"ssh_ls_pids={app_pids}" if app_pids else "ssh_ls=not running"
+
+    saved_alias: str | None = None
+    saved_rt_hash: str | None = None
+    if active_email:
+        matches = [
+            (al, ob) for al, ob, _ in saved_rows
+            if str(ob.get("id_token_email") or "").lower() == str(active_email).lower()
+        ]
+        if matches:
+            exact_m = [m for m in matches if token_hash(m[1]) == active_hash]
+            picked = exact_m[0] if exact_m else matches[0]
+            saved_alias = picked[0]
+            saved_rt_hash = token_hash(picked[1])
+
+    can_update_saved = bool(
+        active_email
+        and active_hash != "-"
+        and (saved_alias is None or saved_rt_hash != active_hash)
+    )
+    if can_update_saved:
+        if saved_alias:
+            notes.append(
+                f"Live token ({active_hash}) differs from saved '{saved_alias}' ({saved_rt_hash}); "
+                "run 'agy-acct save' to update."
+            )
+        else:
+            notes.append(
+                f"Active account {active_email} ({active_hash}) is not saved yet; "
+                "run 'agy-acct save' to save."
+            )
+
+    return {
+        "host": host,
+        "hostname": hostname_short,
+        "os": platform.system(),
+        "active_email": active_email,
+        "rt_hash": active_hash,
+        "kc_email": (kc or {}).get("id_token_email") if is_macos() else None,
+        "kc_hash": token_hash(kc) if is_macos() else None,
+        "kc_error": kc_err,
+        "cli_email": tf_email,
+        "cli_hash": token_hash(tf),
+        "app2_email": app2_email,
+        "app2_hash": token_hash(app2_tf),
+        "app2_runtime": app2_runtime,
+        "app2_ui_email": ui_last,
+        "app2_pids": app_pids,
+        "saved_alias": saved_alias,
+        "saved_rt_hash": saved_rt_hash,
+        "can_update_saved": can_update_saved,
+        "warnings": warnings,
+        "notes": notes,
+    }
+
+
+def _print_status_block(data: dict[str, Any]) -> None:
+    print(f"Host        : {data.get('host')} (hostname={data.get('hostname')})")
+    print(f"Active Cred : {data.get('active_email') or '(signed out)'} (rt_hash={data.get('rt_hash')})")
+    if data.get("os") == "Darwin":
+        kc_str = f"ERROR: {data['kc_error']}" if data.get("kc_error") else f"{data.get('kc_email') or '(none)'} (rt_hash={data.get('kc_hash')})"
+        print(f"Keychain    : {kc_str}")
+    print(f"CLI Token   : {data.get('cli_email') or '(none)'} (rt_hash={data.get('cli_hash')})")
+    print(f"App2 Token  : {data.get('app2_email') or '(none)'} (rt_hash={data.get('app2_hash')})")
+    print(f"App2 Runtime: {data.get('app2_runtime')}")
+    for note in data.get("notes") or []:
+        print(f"NOTE        : {note}")
+    for warn in data.get("warnings") or []:
+        print(f"WARNING     : {warn}")
+
+
+def cmd_status(args: argparse.Namespace) -> int:
+    data = collect_status_data()
+    if getattr(args, "json", False):
+        print(json.dumps(data, ensure_ascii=False))
+        return 2 if data["warnings"] else 0
+
+    _print_status_block(data)
+    return 2 if data["warnings"] else 0
+
+
+def apply_local_switch(
+    account_query: str,
+    *,
+    restart_app: bool = False,
+    stop_ssh_ls: bool = True,
+) -> dict[str, Any]:
+    """Switch credentials on the current host (CLI + Antigravity 2.0)."""
+    alias, obj, _ = resolve_account(account_query)
+    email = str(obj.get("id_token_email", ""))
+    host = self_host()
+    write_active_credential(obj)
+    print(f"[{host}] Switched active credential to {alias} ({email})")
+
+    extra_notes: list[str] = []
+    if is_macos():
+        if restart_app:
+            app_res = restart_macos_antigravity_app()
+            if app_res == "restarted":
+                print(f"[{host}] Restarted Antigravity.app for {email}")
+                extra_notes.append("app=restarted")
+            elif app_res == "skipped-active-agent":
+                print(f"[{host}] Notice: active Antigravity agent session detected; skipped app restart. Reopen manually with Cmd+Q.")
+                extra_notes.append("app=protected-skip")
+            else:
+                print(f"[{host}] Antigravity.app is not running; next launch will use {email}")
+                extra_notes.append("app=not-running")
+        else:
+            pids = find_macos_antigravity_pids()
+            if pids:
+                print(f"[{host}] Hint: Antigravity.app is running (PID: {','.join(map(str, pids))}); reopen with Cmd+Q to load {email}")
+                extra_notes.append("app=needs-manual-reopen")
+    elif stop_ssh_ls:
+        stopped, still = stop_linux_ssh_ls()
+        if stopped:
+            print(f"[{host}] Stopped old Antigravity 2.0 SSH server (PID: {','.join(map(str, stopped))}); next SSH reconnect will load {email}")
+            extra_notes.append(f"ssh_ls_stopped={','.join(map(str, stopped))}")
+        if still:
+            print(f"[{host}] Warning: Antigravity 2.0 SSH server (PID: {','.join(map(str, still))}) did not exit within 6s", file=sys.stderr)
+            extra_notes.append(f"ssh_ls_still={','.join(map(str, still))}")
+
+    return {"host": host, "alias": alias, "email": email, "rt_hash": token_hash(obj), "notes": extra_notes}
+
+
+def cmd_use(args: argparse.Namespace) -> int:
+    apply_local_switch(
+        args.account,
+        restart_app=bool(getattr(args, "restart_app", False)),
+        stop_ssh_ls=not bool(getattr(args, "no_stop_ssh_ls", False)),
+    )
+    return 0
+
+
+def cmd_save(args: argparse.Namespace) -> int:
+    cred = read_active_credential()
+    if not cred or token_hash(cred) == "-":
+        print("Error: no active credential found on this host to save.", file=sys.stderr)
+        return 1
+
+    explicit_email = getattr(args, "email", None)
+    email = explicit_email.strip() if isinstance(explicit_email, str) and explicit_email.strip() else infer_credential_email(cred)
+    if not email:
+        print("Error: could not determine account email for active credential; pass --email <address>.", file=sys.stderr)
+        return 1
+
+    raw_alias = getattr(args, "alias", None)
+    if isinstance(raw_alias, str) and raw_alias.strip():
+        alias = validate_alias(raw_alias.strip())
+    else:
+        matched = [
+            al for al, ob, _ in list_saved_accounts()
+            if str(ob.get("id_token_email") or "").lower() == email.lower()
+        ]
+        if matched:
+            alias = matched[0]
+        else:
+            local_part = re.sub(r"[^A-Za-z0-9._-]", "_", email.split("@", 1)[0]) or "account"
+            alias = validate_alias(local_part[:64])
+
+    ensure_accounts_dir()
+    clean = {k: v for k, v in cred.items() if k != "writer_id"}
+    clean["id_token_email"] = email
+    out = ACCOUNTS_DIR / f"{alias}.json"
+    write_secret_json(out, clean)
+    meta = load_meta()
+    meta[alias] = {
+        "email": email,
+        "updated_at": dt.datetime.now(dt.timezone.utc).isoformat(),
+    }
+    save_meta(meta)
+    # Re-align local Keychain + token files so id_token_email and all stores match.
+    write_active_credential(clean)
+
+    rhash = token_hash(clean)
+    if getattr(args, "json", False):
+        print(json.dumps({"alias": alias, "email": email, "rt_hash": rhash, "updated": True}, ensure_ascii=False))
+        return 0
+    print(f"Saved credential: {alias} -> {email} (rt_hash={rhash}, {out})")
+    return 0
+
+
+def _existing_alias_email(alias: str) -> str | None:
+    path = ACCOUNTS_DIR / f"{alias}.json"
+    if not path.exists():
+        return None
+    try:
+        obj = json.loads(path.read_text(encoding="utf-8"))
+        email = obj.get("id_token_email")
+        return str(email) if email else None
+    except Exception:
+        return None
+
+
+def _sync_token_file_from_active(cred: dict[str, Any]) -> None:
+    clean = {k: v for k, v in cred.items() if k != "writer_id"}
+    payload = dict(clean)
+    payload["writer_id"] = secrets.token_urlsafe(16)
+    if is_macos():
+        if not ACTIVE_TOKEN_FILE.exists():
+            compact = json.dumps(payload, separators=(",", ":"))
+            write_secret_text(ACTIVE_TOKEN_FILE, compact)
+        write_secret_json(APP2_TOKEN_FILE, payload)
+    else:
+        write_secret_json(APP2_TOKEN_FILE, payload)
+
+
+def _interactive_add_account(
+    alias: str,
+    *,
+    expected_email: str | None = None,
+    restore_prev: bool = False,
+) -> dict[str, Any]:
+    """Perform official browser OAuth login via `agy` without calling `/logout`."""
+    alias = validate_alias(alias)
+    prev_cred = read_active_credential()
+    prev_email = (prev_cred or {}).get("id_token_email")
+    target_email = expected_email or _existing_alias_email(alias)
+
+    print(f"Preparing native OAuth login -> alias {alias!r} (without calling /logout).")
+    if target_email:
+        print(f"Please sign in with Google account: {target_email}")
+    if prev_email:
+        print(f"Backed up current credential ({prev_email}); it will be restored on cancel or error.")
+
+    delete_active_credential_only_local()
+    print("Launching `agy`: complete sign-in in your browser, then exit `agy` (Ctrl+D twice or `/exit`).")
+
+    restored = False
+    try:
+        subprocess.run([agy_bin()], check=False)
+        new_cred = read_active_credential()
+        if not new_cred or not new_cred.get("id_token_email"):
+            raise RuntimeError("No new credential detected after `agy` exited.")
+
+        new_email = str(new_cred["id_token_email"])
+        if target_email and new_email.lower() != target_email.lower():
+            print(
+                f"Warning: signed in as {new_email}, but alias {alias!r} was previously bound to {target_email}.",
+                file=sys.stderr,
+            )
+            if sys.stdin.isatty():
+                ans = input(f"Overwrite alias {alias!r} with {new_email}? [y/N] ").strip().lower()
+                confirmed = ans in ("y", "yes")
+            else:
+                confirmed = False
+            if not confirmed:
+                raise RuntimeError(f"Cancelled overwriting {alias!r} ({new_email} != {target_email})")
+
+        if prev_cred and token_hash(new_cred) == token_hash(prev_cred) and new_email == prev_email:
+            print(f"Detected identical credential ({new_email}); saving to {alias}.")
+
+        ensure_accounts_dir()
+        clean = {k: v for k, v in new_cred.items() if k != "writer_id"}
+        write_secret_json(ACCOUNTS_DIR / f"{alias}.json", clean)
+        meta = load_meta()
+        meta[alias] = {
+            "email": new_email,
+            "updated_at": dt.datetime.now(dt.timezone.utc).isoformat(),
+        }
+        save_meta(meta)
+        print(f"Saved credential: {alias} ({new_email})")
+
+        if restore_prev and prev_cred:
+            write_active_credential(prev_cred)
+            restored = True
+            print(f"Restored previous active credential: {prev_email}")
+        else:
+            _sync_token_file_from_active(new_cred)
+        return clean
+    except KeyboardInterrupt:
+        if prev_cred and not restored:
+            write_active_credential(prev_cred)
+            print(f"\nRestored previous credential: {prev_email}", file=sys.stderr)
+        raise
+    except Exception:
+        if prev_cred and not restored:
+            write_active_credential(prev_cred)
+            print(f"Restored previous credential: {prev_email}", file=sys.stderr)
+        raise
+
+
+def cmd_add(args: argparse.Namespace) -> int:
+    try:
+        _interactive_add_account(
+            args.alias,
+            restore_prev=bool(args.restore_prev),
+        )
+        return 0
+    except KeyboardInterrupt:
+        print("\nCancelled.", file=sys.stderr)
+        return 130
+    except Exception as exc:
+        print(f"Add failed: {exc}", file=sys.stderr)
+        return 1
+
+
+def cmd_rm(args: argparse.Namespace) -> int:
+    """Safely remove saved account file (exact alias/email match; keeps active credential)."""
+    alias, obj, _ = resolve_exact_account(args.account)
+    email = str(obj.get("id_token_email") or "")
+    target_path = ACCOUNTS_DIR / f"{alias}.json"
+
+    active = read_active_credential()
+    if active and str(active.get("id_token_email") or "").lower() == email.lower():
+        print(f"Note: {email} is currently active on this host; removing the saved copy will not sign out active sessions.")
+
+    if target_path.exists():
+        target_path.unlink()
+    meta = load_meta()
+    if alias in meta:
+        del meta[alias]
+        save_meta(meta)
+    print(f"[{self_host()}] Removed saved account: {alias} ({email})")
+
+    me = self_host()
+    if getattr(args, "all_hosts", False) or getattr(args, "hosts", None):
+        hosts = [h for h in load_hosts(getattr(args, "hosts", None)) if h != me]
+        remote_py = """
+import json, os, sys, tempfile
+from pathlib import Path
+
+p = json.load(sys.stdin)
+alias = p["alias"]
+acc_dir = Path.home() / ".gemini/antigravity-cli/accounts"
+removed = False
+target = acc_dir / f"{alias}.json"
+if target.exists():
+    target.unlink()
+    removed = True
+meta_path = acc_dir / ".meta.json"
+if meta_path.exists():
+    try:
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    except Exception:
+        meta = {}
+    if isinstance(meta, dict) and alias in meta:
+        del meta[alias]
+        fd, tmp = tempfile.mkstemp(prefix=".tmp-", dir=str(acc_dir))
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps(meta, indent=2) + "\\n")
+        os.replace(tmp, meta_path)
+        os.chmod(meta_path, 0o600)
+        removed = True
+print("removed" if removed else "not-found")
+""".strip()
+        failed = 0
+        for host in hosts:
+            try:
+                res = _remote_py_exec(host, remote_py, {"alias": alias}, timeout=15)
+                print(f"[{host}] {res}: {alias}")
+            except Exception as exc:
+                print(f"[{host}] FAIL: {exc}", file=sys.stderr)
+                failed += 1
+        return 1 if failed else 0
+    return 0
+
+
+def ssh_run(host: str, remote_cmd: str, stdin_text: str | None = None, timeout: int = 25) -> subprocess.CompletedProcess[str]:
+    target = ssh_target_for(validate_host_token(host))
+    return subprocess.run(
+        [
+            "ssh",
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "ConnectTimeout=5",
+            target,
+            remote_cmd,
+        ],
+        input=stdin_text,
+        text=True,
+        capture_output=True,
+        timeout=timeout,
+    )
+
+
+def _remote_py_exec(host: str, script: str, payload: dict[str, Any], timeout: int = 25) -> str:
+    remote_cmd = f"python3 -c {shlex.quote(script)}"
+    proc = ssh_run(host, remote_cmd, stdin_text=json.dumps(payload), timeout=timeout)
+    if proc.returncode != 0:
+        raise RuntimeError((proc.stderr or proc.stdout).strip() or f"ssh exit {proc.returncode}")
+    return proc.stdout.strip()
+
+
+REMOTE_SYNC_PY = """
+import datetime as dt, hashlib, json, os, sys, tempfile
+from pathlib import Path
+
+p = json.load(sys.stdin)
+force = bool(p.get("force"))
+acc_dir = Path.home() / ".gemini/antigravity-cli/accounts"
+acc_dir.mkdir(parents=True, exist_ok=True)
+os.chmod(acc_dir, 0o700)
+meta_path = acc_dir / ".meta.json"
+try:
+    meta = json.loads(meta_path.read_text(encoding="utf-8")) if meta_path.exists() else {}
+    if not isinstance(meta, dict):
+        meta = {}
+except Exception:
+    meta = {}
+
+def rt_hash(obj):
+    rt = (obj.get("token") or {}).get("refresh_token", "")
+    return hashlib.sha256(rt.encode("utf-8")).hexdigest()[:10] if rt else "-"
+
+def parse_ts(raw):
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    s = raw.strip()
+    if s.endswith("Z"):
+        s = s[:-1] + "+00:00"
+    try:
+        d = dt.datetime.fromisoformat(s)
+        if d.tzinfo is None:
+            d = d.replace(tzinfo=dt.timezone.utc)
+        return d
+    except Exception:
+        return None
+
+def w(dst, obj):
+    fd, tmp = tempfile.mkstemp(prefix=".tmp-", dir=str(dst.parent))
+    os.fchmod(fd, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        fh.write(json.dumps(obj, indent=2) + "\\n")
+    os.replace(tmp, dst)
+    os.chmod(dst, 0o600)
+
+synced = 0
+up_to_date = 0
+kept_newer = 0
+results = {}
+meta_changed = False
+for item in p["items"]:
+    alias = item["alias"]
+    inc_tok = item["token"]
+    inc_meta = {
+        "email": inc_tok.get("id_token_email"),
+        "updated_at": (item.get("meta") or {}).get("updated_at") or dt.datetime.now(dt.timezone.utc).isoformat(),
+    }
+    target = acc_dir / f"{alias}.json"
+    if target.exists():
+        try:
+            cur_tok = json.loads(target.read_text(encoding="utf-8"))
+        except Exception:
+            cur_tok = None
+        if isinstance(cur_tok, dict) and rt_hash(cur_tok) == rt_hash(inc_tok):
+            up_to_date += 1
+            results[alias] = "up-to-date"
+            cur_meta = meta.get(alias, {})
+            if not isinstance(cur_meta, dict) or "updated_at" not in cur_meta or "plan" in cur_meta or "source" in cur_meta:
+                meta[alias] = {
+                    "email": inc_meta["email"],
+                    "updated_at": (cur_meta.get("updated_at") if isinstance(cur_meta, dict) else None) or inc_meta["updated_at"],
+                }
+                meta_changed = True
+            continue
+        if not force:
+            cur_ts = parse_ts((meta.get(alias) or {}).get("updated_at"))
+            if cur_ts is None:
+                cur_ts = dt.datetime.fromtimestamp(target.stat().st_mtime, tz=dt.timezone.utc)
+            inc_ts = parse_ts(inc_meta.get("updated_at"))
+            if inc_ts is not None and cur_ts > inc_ts:
+                kept_newer += 1
+                results[alias] = "kept-newer"
+                continue
+
+    w(target, inc_tok)
+    meta[alias] = inc_meta
+    synced += 1
+    results[alias] = "synced"
+    meta_changed = True
+
+if meta_changed or not meta_path.exists():
+    w(meta_path, meta)
+
+print(json.dumps({"synced": synced, "up_to_date": up_to_date, "kept_newer": kept_newer, "results": results}))
+""".strip()
+
+
+def sync_accounts_to_host(
+    host: str,
+    items: list[tuple[str, dict[str, Any], dict[str, Any]]],
+    force: bool = False,
+) -> tuple[int, int, int, dict[str, str]]:
+    """Batch-sync saved credentials over SSH stdin with token-hash & timestamp comparison."""
+    payload_items = []
+    for alias, obj, meta_entry in items:
+        m = dict(meta_entry) if isinstance(meta_entry, dict) else {}
+        if not m.get("updated_at"):
+            src_path = ACCOUNTS_DIR / f"{alias}.json"
+            if src_path.exists():
+                m["updated_at"] = dt.datetime.fromtimestamp(src_path.stat().st_mtime, tz=dt.timezone.utc).isoformat()
+        payload_items.append({"alias": alias, "token": obj, "meta": m})
+
+    payload = {"force": force, "items": payload_items}
+    out = _remote_py_exec(host, REMOTE_SYNC_PY, payload, timeout=25)
+    parsed = json.loads(out)
+    return int(parsed["synced"]), int(parsed["up_to_date"]), int(parsed["kept_newer"]), dict(parsed["results"])
+
+
+def sync_account_to_host(host: str, alias: str, obj: dict[str, Any], meta_entry: dict[str, Any], force: bool = False) -> str:
+    _, _, _, results = sync_accounts_to_host(host, [(alias, obj, meta_entry)], force=force)
+    return results.get(alias, "synced")
+
+
+def deploy_script_to_host(host: str) -> str:
+    """Deploy `agy-acct` to remote ~/.local/bin/agy-acct and set remote self_host cleanly."""
+    cfg = load_config()
+    canon = validate_host_token(host, cfg=cfg)
+    script_src = Path(__file__).read_text(encoding="utf-8")
+    payload = {
+        "self_host": canon,
+        "launchd_label": cfg.get("launchd_label", DEFAULT_LAUNCHD_LABEL),
+        "script": script_src,
+    }
+    remote_py = """
+import json, os, platform, subprocess, sys, tempfile
+from pathlib import Path
+
+p = json.load(sys.stdin)
+bin_dir = Path.home() / ".local/bin"
+bin_dir.mkdir(parents=True, exist_ok=True)
+dst = bin_dir / "agy-acct"
+fd, tmp = tempfile.mkstemp(prefix=".tmp-", dir=str(bin_dir))
+os.fchmod(fd, 0o755)
+with os.fdopen(fd, "w", encoding="utf-8") as fh:
+    fh.write(p["script"])
+os.replace(tmp, dst)
+os.chmod(dst, 0o755)
+
+xdg = os.environ.get("XDG_CONFIG_HOME", "").strip()
+cfg_base = Path(xdg).expanduser() if xdg else (Path.home() / ".config")
+cfg_path = Path(os.environ["AGY_ACCT_CONFIG"]).expanduser() if os.environ.get("AGY_ACCT_CONFIG", "").strip() else (cfg_base / "agy-acct" / "config.json")
+cfg_path.parent.mkdir(parents=True, exist_ok=True)
+try:
+    rcfg = json.loads(cfg_path.read_text(encoding="utf-8")) if cfg_path.exists() else {}
+    if not isinstance(rcfg, dict):
+        rcfg = {}
+except Exception:
+    rcfg = {}
+rcfg["self_host"] = p["self_host"]
+if not rcfg.get("hosts"):
+    rcfg["hosts"] = [p["self_host"]]
+if not rcfg.get("launchd_label") and p.get("launchd_label"):
+    rcfg["launchd_label"] = p["launchd_label"]
+fd2, tmp2 = tempfile.mkstemp(prefix=".tmp-", dir=str(cfg_path.parent))
+os.fchmod(fd2, 0o600)
+with os.fdopen(fd2, "w", encoding="utf-8") as fh2:
+    fh2.write(json.dumps(rcfg, indent=2) + "\\n")
+os.replace(tmp2, cfg_path)
+os.chmod(cfg_path, 0o600)
+
+aqua = "linux"
+if platform.system() == "Darwin":
+    r = subprocess.run([str(dst), "_setup-aqua"], text=True, capture_output=True)
+    if r.returncode != 0:
+        raise SystemExit((r.stderr or r.stdout).strip())
+    aqua = r.stdout.strip() or "aqua-ok"
+
+print(json.dumps({"host": p["self_host"], "os": platform.system(), "detail": aqua}))
+""".strip()
+    out = _remote_py_exec(canon, remote_py, payload, timeout=25)
+    info = json.loads(out)
+    return f"script updated ({info.get('os')}: {info.get('detail')})"
+
+
+def cmd_sync(args: argparse.Namespace) -> int:
+    me = self_host()
+    hosts = [h for h in load_hosts(args.hosts) if h != me]
+    if not hosts:
+        print("No remote hosts configured. Use `agy-acct init` or `agy-acct hosts add` to add remote hosts.")
+        return 0
+
+    script_only = bool(getattr(args, "script_only", False))
+    with_script = script_only or bool(getattr(args, "with_script", False))
+    rows = [] if script_only else list_saved_accounts()
+    if not script_only and not rows:
+        print("No saved accounts to sync (pass --script-only to update remote script only).", file=sys.stderr)
+        return 1
+
+    failed = 0
+    for host in hosts:
+        print(f"=== Syncing to {host} ({ssh_target_for(host)}) ===")
+        try:
+            probe = ssh_run(host, "true", timeout=8)
+            if probe.returncode != 0:
+                raise RuntimeError((probe.stderr or probe.stdout).strip())
+            if with_script:
+                dep = deploy_script_to_host(host)
+                print(f"[{host}] Script: {dep}")
+            if not script_only:
+                synced, up_to_date, kept_newer, _ = sync_accounts_to_host(host, rows, force=bool(args.force))
+                print(f"[{host}] Accounts: updated {synced}, up-to-date {up_to_date}, kept newer {kept_newer}.")
+        except Exception as exc:
+            print(f"[{host}] FAIL: {exc}", file=sys.stderr)
+            failed += 1
+    return 1 if failed else 0
+
+
+def _build_remote_use_flags(*, restart_app: bool, stop_ssh_ls: bool) -> str:
+    flags: list[str] = []
+    if restart_app:
+        flags.append("--restart-app")
+    if not stop_ssh_ls:
+        flags.append("--no-stop-ssh-ls")
+    return " ".join(flags)
+
+
+def _switch_targets(
+    targets: list[tuple[str, tuple[str, dict[str, Any], dict[str, Any]]]],
+    *,
+    restart_app: bool = False,
+    stop_ssh_ls: bool = True,
+    as_json: bool = False,
+) -> int:
+    me = self_host()
+    if not as_json:
+        print("Switch plan:")
+        for host, (alias, obj, _) in targets:
+            mark = " (this host)" if host == me else f" (ssh {ssh_target_for(host)})"
+            print(f"  - {host:12s}{mark:18s} -> {alias} ({obj.get('id_token_email', '')})")
+        print("")
+
+    results: list[dict[str, Any]] = []
+    remote_flags = _build_remote_use_flags(
+        restart_app=restart_app,
+        stop_ssh_ls=stop_ssh_ls,
+    )
+
+    for host, (alias, obj, meta_entry) in targets:
+        email = str(obj.get("id_token_email", ""))
+        if host == me:
+            try:
+                if as_json:
+                    import contextlib, io
+                    buf = io.StringIO()
+                    with contextlib.redirect_stdout(buf):
+                        info = apply_local_switch(alias, restart_app=restart_app, stop_ssh_ls=stop_ssh_ls)
+                else:
+                    info = apply_local_switch(alias, restart_app=restart_app, stop_ssh_ls=stop_ssh_ls)
+                suffix = f" ({', '.join(info['notes'])})" if info["notes"] else " (ok)"
+                results.append({"host": host, "ok": True, "alias": alias, "email": email, "detail": f"{email}{suffix}"})
+            except Exception as exc:
+                if not as_json:
+                    print(f"[{host}] FAIL: {exc}", file=sys.stderr)
+                results.append({"host": host, "ok": False, "alias": alias, "email": email, "detail": str(exc)})
+            continue
+
+        try:
+            sync_res = sync_account_to_host(host, alias, obj, meta_entry, force=True)
+            cmd = f"~/.local/bin/agy-acct use {shlex.quote(alias)}"
+            if remote_flags:
+                cmd = f"{cmd} {remote_flags}"
+            proc = ssh_run(host, cmd, timeout=35)
+            if proc.returncode != 0:
+                raise RuntimeError((proc.stderr or proc.stdout).strip() or f"remote use exit {proc.returncode}")
+            if not as_json:
+                for line in proc.stdout.strip().splitlines():
+                    print(line)
+            results.append({"host": host, "ok": True, "alias": alias, "email": email, "detail": f"{email} ({sync_res})"})
+        except Exception as exc:
+            msg = str(exc).splitlines()[-1] if str(exc) else "unknown error"
+            if not as_json:
+                print(f"[{host}] FAIL: {msg}", file=sys.stderr)
+            results.append({"host": host, "ok": False, "alias": alias, "email": email, "detail": msg})
+
+    failed = sum(1 for r in results if not r["ok"])
+    if as_json:
+        print(json.dumps(results, ensure_ascii=False, indent=2))
+        return 1 if failed else 0
+
+    print("\n=== Switch Summary ===")
+    for r in results:
+        tag = "OK  " if r["ok"] else "FAIL"
+        print(f"  [{tag}] {r['host']:12s} -> {r['detail']}")
+    return 1 if failed else 0
+
+
+def _parse_set_assignments(
+    raw_specs: list[str],
+    default_acct: str | None,
+    fallback_hosts: list[str],
+) -> list[tuple[str, tuple[str, dict[str, Any], dict[str, Any]]]]:
+    tokens: list[str] = []
+    for raw in raw_specs:
+        for piece in raw.split(","):
+            p = piece.strip()
+            if p:
+                tokens.append(p)
+
+    # Shorthand: `agy-acct set <account>` switches all target hosts to one account.
+    if len(tokens) == 1 and "=" not in tokens[0]:
+        if default_acct:
+            raise ValueError("Single-account shorthand cannot be combined with --default.")
+        resolved = resolve_account(tokens[0])
+        return [(h, resolved) for h in fallback_hosts]
+
+    cfg = load_config()
+    assigned: dict[str, tuple[str, dict[str, Any], dict[str, Any]]] = {}
+    explicit_order: list[str] = []
+    for tok in tokens:
+        if "=" not in tok:
+            raise ValueError(f"Invalid assignment {tok!r}; expected <account> or <host>=<account> (e.g. local=work)")
+        raw_host, raw_acct = tok.split("=", 1)
+        host = validate_host_token(raw_host, cfg=cfg)
+        acct_q = raw_acct.strip()
+        if not acct_q:
+            raise ValueError(f"Missing account name for host {host!r} (e.g. {host}=work)")
+        if host in assigned:
+            raise ValueError(f"Duplicate assignment for host {host!r}")
+        assigned[host] = resolve_account(acct_q)
+        explicit_order.append(host)
+
+    if default_acct:
+        default_resolved = resolve_account(default_acct)
+        ordered_hosts = list(fallback_hosts)
+        for h in explicit_order:
+            if h not in ordered_hosts:
+                ordered_hosts.append(h)
+        return [(h, assigned.get(h, default_resolved)) for h in ordered_hosts]
+
+    if not explicit_order:
+        raise ValueError("Specify <account>, <host>=<account>, or --default <account>.")
+    return [(h, assigned[h]) for h in explicit_order]
+
+
+def cmd_set(args: argparse.Namespace) -> int:
+    fallback_hosts = load_hosts(args.hosts)
+    targets = _parse_set_assignments(args.assignments, args.default, fallback_hosts)
+    return _switch_targets(
+        targets,
+        restart_app=bool(getattr(args, "restart_app", False)),
+        stop_ssh_ls=not bool(getattr(args, "no_stop_ssh_ls", False)),
+        as_json=bool(getattr(args, "json", False)),
+    )
+
+
+def cmd_all_status(args: argparse.Namespace) -> int:
+    me = self_host()
+    cfg = load_config()
+    hosts = load_hosts(args.hosts)
+    summary_rows: list[dict[str, Any]] = []
+    failed = 0
+
+    for host in hosts:
+        is_self = host == me
+        target = None if is_self else ssh_target_for(host, cfg=cfg)
+        if not getattr(args, "json", False):
+            tag = " (this host)" if is_self else f" (ssh {target})"
+            print(f"=== {host}{tag} ===")
+
+        if is_self:
+            data = collect_status_data()
+            data["host"] = host
+            data["ssh_target"] = None
+            data["reachable"] = True
+            summary_rows.append(data)
+            if not getattr(args, "json", False):
+                _print_status_block(data)
+            if data["warnings"]:
+                failed += 1
+            continue
+
+        try:
+            proc = ssh_run(host, "~/.local/bin/agy-acct status --json", timeout=25)
+            raw = proc.stdout.strip()
+            parsed = json.loads(raw) if raw.startswith("{") else None
+            if isinstance(parsed, dict):
+                parsed["host"] = host
+                parsed["ssh_target"] = target
+                parsed["reachable"] = True
+                summary_rows.append(parsed)
+                if not getattr(args, "json", False):
+                    _print_status_block(parsed)
+                if proc.returncode != 0:
+                    failed += 1
+            else:
+                out = (proc.stdout or proc.stderr).strip()
+                if not getattr(args, "json", False):
+                    print(out)
+                summary_rows.append({
+                    "host": host,
+                    "ssh_target": target,
+                    "reachable": proc.returncode == 0,
+                    "active_email": None,
+                    "rt_hash": "-",
+                    "app2_runtime": "legacy/non-json",
+                    "warnings": [out] if proc.returncode != 0 else [],
+                    "notes": [],
+                })
+                if proc.returncode != 0:
+                    failed += 1
+        except Exception as exc:
+            err = str(exc).strip()
+            if not getattr(args, "json", False):
+                print(f"UNREACHABLE: {err}")
+            summary_rows.append({
+                "host": host,
+                "ssh_target": target,
+                "reachable": False,
+                "active_email": None,
+                "rt_hash": "-",
+                "app2_runtime": "unreachable",
+                "warnings": [err],
+                "notes": [],
+            })
+            failed += 1
+
+    if getattr(args, "json", False):
+        print(json.dumps(summary_rows, ensure_ascii=False, indent=2))
+        return 1 if failed else 0
+
+    print("\n=== Overview ===")
+    print(f"{'HOST':14s} {'ACCOUNT':30s} {'HASH':11s} {'APP2 RUNTIME / NOTES'}")
+    for r in summary_rows:
+        h = str(r.get("host") or "?")
+        acct = str(r.get("active_email") or "(signed out)")
+        rhash = str(r.get("rt_hash") or "-")
+        extra = str(r.get("app2_runtime") or "")
+        warns = r.get("warnings") or []
+        notes = r.get("notes") or []
+        if warns:
+            extra = f"WARN: {warns[0]}"
+        elif notes:
+            extra = f"{extra} | {notes[0]}"
+        print(f"{h:14s} {acct:30s} {rhash:11s} {extra}")
+    return 1 if failed else 0
+
+
+def cmd_hosts(args: argparse.Namespace) -> int:
+    action = getattr(args, "hosts_cmd", None) or "list"
+    cfg = load_config()
+    me = self_host()
+
+    if action == "list":
+        rows = []
+        reverse_aliases: dict[str, list[str]] = {}
+        for a, target in (cfg.get("host_aliases") or {}).items():
+            reverse_aliases.setdefault(target, []).append(a)
+        for h in cfg.get("hosts") or ["local"]:
+            rows.append({
+                "host": h,
+                "is_self": h == me,
+                "ssh_target": None if h == me else ssh_target_for(h, cfg=cfg),
+                "aliases": sorted(reverse_aliases.get(h, [])),
+            })
+        if getattr(args, "json", False):
+            print(json.dumps({"config_path": str(config_file_path()), "self_host": me, "hosts": rows}, indent=2))
+            return 0
+        print(f"Config path: {config_file_path()}")
+        print(f"{'HOST':16s} {'SELF':5s} {'SSH TARGET':20s} {'ALIASES'}")
+        for r in rows:
+            mark = "*" if r["is_self"] else ""
+            target_str = "(local)" if r["is_self"] else str(r["ssh_target"] or r["host"])
+            alias_str = ", ".join(r["aliases"]) if r["aliases"] else "-"
+            print(f"{r['host']:16s} {mark:5s} {target_str:20s} {alias_str}")
+        return 0
+
+    if action == "scan-ssh":
+        discovered = parse_ssh_config_hosts()
+        configured = set(cfg.get("hosts") or []) | set((cfg.get("ssh_targets") or {}).values())
+        payload = [{"host": h, "configured": h in configured} for h in discovered]
+        if getattr(args, "json", False):
+            print(json.dumps(payload, indent=2))
+            return 0
+        if not payload:
+            print("No concrete Host entries found in ~/.ssh/config.")
+            return 0
+        for row in payload:
+            mark = "[configured]" if row["configured"] else "[available] "
+            print(f"  {mark} {row['host']}")
+        return 0
+
+    if action == "add":
+        host = validate_host_token(args.name, cfg=cfg)
+        if host not in cfg["hosts"]:
+            cfg["hosts"].append(host)
+        if args.ssh_target:
+            target = args.ssh_target.strip()
+            if not HOST_TOKEN_RE.match(target):
+                raise ValueError(f"Invalid ssh_target {target!r}")
+            cfg["ssh_targets"][host] = target
+        if args.alias:
+            for a in args.alias.split(","):
+                tok = a.strip().lower()
+                if tok:
+                    cfg["host_aliases"][tok] = host
+        save_config(cfg)
+        print(f"Saved host {host!r} -> {config_file_path()}")
+        return 0
+
+    if action == "rm":
+        host = validate_host_token(args.name, cfg=cfg)
+        if host == me:
+            raise ValueError(f"Cannot remove active self_host {host!r}.")
+        cfg["hosts"] = [h for h in cfg["hosts"] if h != host]
+        cfg["ssh_targets"].pop(host, None)
+        cfg["host_aliases"] = {k: v for k, v in cfg["host_aliases"].items() if v != host}
+        save_config(cfg)
+        print(f"Removed host {host!r} from {config_file_path()}")
+        return 0
+
+    raise ValueError(f"Unknown hosts action: {action!r}")
+
+
+def cmd_init(args: argparse.Namespace) -> int:
+    """Create or update ~/.config/agy-acct/config.json (optionally scanning ~/.ssh/config)."""
+    cfg = load_config()
+    ssh_hosts = parse_ssh_config_hosts()
+
+    if getattr(args, "non_interactive", False):
+        self_name = validate_host_token(args.self_host or cfg.get("self_host") or "local", cfg=cfg)
+        if args.hosts:
+            raw = [validate_host_token(h.strip(), cfg=cfg) for h in args.hosts.split(",") if h.strip()]
+        else:
+            raw = [self_name]
+        if self_name not in raw:
+            raw.insert(0, self_name)
+        cfg["self_host"] = self_name
+        cfg["hosts"] = list(dict.fromkeys(raw))
+        if args.launchd_label:
+            lbl = args.launchd_label.strip()
+            if not LABEL_RE.match(lbl):
+                raise ValueError(f"Invalid launchd_label: {lbl!r}")
+            cfg["launchd_label"] = lbl
+        out = save_config(cfg)
+        print(f"Wrote config: {out}")
+        return 0
+
+    if not sys.stdin.isatty():
+        print("Error: interactive `init` requires a TTY (or pass `--non-interactive`).", file=sys.stderr)
+        return 1
+
+    print(f"Initializing agy-acct config -> {config_file_path()}")
+    cur_self = str(cfg.get("self_host") or "local")
+    ans_self = input(f"Name for this local machine [{cur_self}]: ").strip()
+    self_name = validate_host_token(ans_self or cur_self, cfg=cfg)
+
+    hosts_list = [self_name]
+    if ssh_hosts:
+        print("\nDetected concrete Host entries in ~/.ssh/config:")
+        for idx, h in enumerate(ssh_hosts, 1):
+            print(f"  {idx:2d}. {h}")
+        raw_pick = input(
+            "Enter remote hosts to manage (comma-separated names or numbers, 'all', or Enter for local only): "
+        ).strip()
+        if raw_pick.lower() == "all":
+            hosts_list.extend(h for h in ssh_hosts if h not in hosts_list)
+        elif raw_pick:
+            for item in raw_pick.split(","):
+                tok = item.strip()
+                if not tok:
+                    continue
+                if tok.isdigit() and 1 <= int(tok) <= len(ssh_hosts):
+                    tok = ssh_hosts[int(tok) - 1]
+                canon = validate_host_token(tok, cfg=cfg)
+                if canon not in hosts_list:
+                    hosts_list.append(canon)
+    else:
+        raw_extra = input("Optional remote SSH host names (comma-separated, Enter for local only): ").strip()
+        for item in raw_extra.split(","):
+            tok = item.strip()
+            if tok:
+                canon = validate_host_token(tok, cfg=cfg)
+                if canon not in hosts_list:
+                    hosts_list.append(canon)
+
+    cfg["self_host"] = self_name
+    cfg["hosts"] = hosts_list
+    out = save_config(cfg)
+    print(f"Saved configuration to {out}: hosts={hosts_list}")
+    if is_macos():
+        label = ensure_aqua_agent()
+        print(f"Aqua LaunchAgent ready ({label})")
+    return 0
+
+
+QUICK_GUIDE = """Quick guide (run `agy-acct` with no arguments to show this help):
+  1. Add your first account safely via official browser OAuth (no `/logout`):
+       agy-acct add work
+       agy-acct add personal
+
+  2. List saved accounts (* = active exact match, ~ = same email, different token):
+       agy-acct list
+
+  3. Switch current host or all/selected configured hosts:
+       agy-acct use work
+       agy-acct set work
+       agy-acct set local=work workstation=personal
+       agy-acct set local=work --default personal
+
+  4. Configure multiple hosts from ~/.ssh/config:
+       agy-acct init
+       agy-acct hosts list
+       agy-acct hosts add dev-linux --ssh-target dev-ssh
+
+  5. Check status & sync accounts/script to remote hosts:
+       agy-acct all-status
+       agy-acct sync --with-script
+
+  6. Remove a saved account backup cleanly (does not sign out active sessions):
+       agy-acct rm personal
+"""
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="agy-acct",
+        description="Multi-account switcher for Antigravity CLI (agy) & Antigravity 2.0",
+        epilog=QUICK_GUIDE,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    sub = p.add_subparsers(dest="cmd", required=False)
+
+    sp_list = sub.add_parser("list", aliases=["ls"], help="List saved accounts and active status")
+    sp_list.add_argument("--json", action="store_true", help="Output JSON")
+    sp_list.set_defaults(func=cmd_list)
+
+    sp_status = sub.add_parser("status", help="Show local Keychain / CLI / Antigravity 2.0 token status")
+    sp_status.add_argument("--json", action="store_true", help="Output JSON")
+    sp_status.set_defaults(func=cmd_status)
+
+    sp_all_st = sub.add_parser("all-status", help="Check status across all configured hosts")
+    sp_all_st.add_argument("--hosts", help="Comma-separated host list (default: configured hosts)")
+    sp_all_st.add_argument("--json", action="store_true", help="Output JSON")
+    sp_all_st.set_defaults(func=cmd_all_status)
+
+    sp_use = sub.add_parser("use", help="Switch active credential on the current host")
+    sp_use.add_argument("account", help="Alias, email, prefix, or substring")
+    sp_use.add_argument("--restart-app", action="store_true", help="macOS: reopen Antigravity.app if safe")
+    sp_use.add_argument("--no-stop-ssh-ls", action="store_true", help="Linux: keep existing agy-hub-ssh language_server")
+    sp_use.set_defaults(func=cmd_use)
+
+    sp_set = sub.add_parser("set", help="Switch accounts across configured hosts (uniform or host=account)")
+    sp_set.add_argument("assignments", nargs="*", help="<account> or <host>=<account> specs")
+    sp_set.add_argument("--default", help="Fallback account for unspecified hosts when using <host>=<account>")
+    sp_set.add_argument("--hosts", help="Comma-separated host list (default: configured hosts)")
+    sp_set.add_argument("--restart-app", action="store_true", help="macOS: reopen Antigravity.app if safe")
+    sp_set.add_argument("--no-stop-ssh-ls", action="store_true", help="Linux: keep existing agy-hub-ssh language_server")
+    sp_set.add_argument("--json", action="store_true", help="Output JSON")
+    sp_set.set_defaults(func=cmd_set)
+
+    sp_sync = sub.add_parser("sync", help="Sync saved accounts and/or agy-acct script to remote hosts")
+    sp_sync.add_argument("--hosts", help="Comma-separated remote host list")
+    sp_sync.add_argument("--force", action="store_true", help="Overwrite newer remote tokens")
+    sp_sync.add_argument("--with-script", action="store_true", help="Deploy agy-acct script & Aqua setup before syncing")
+    sp_sync.add_argument("--script-only", action="store_true", help="Deploy agy-acct script & Aqua setup only")
+    sp_sync.set_defaults(func=cmd_sync)
+
+    sp_add = sub.add_parser("add", help="Add or refresh an account safely via official browser login")
+    sp_add.add_argument("alias", help="Alias name for this account")
+    sp_add.add_argument("--restore-prev", action="store_true", help="Restore previous active credential after saving")
+    sp_add.set_defaults(func=cmd_add)
+
+    sp_save = sub.add_parser("save", help="Save or update the currently active local credential")
+    sp_save.add_argument("alias", nargs="?", help="Optional alias (defaults to matching saved alias or email prefix)")
+    sp_save.add_argument("--email", help="Explicit email if missing from active Keychain token")
+    sp_save.add_argument("--json", action="store_true", help="Output JSON")
+    sp_save.set_defaults(func=cmd_save)
+
+    sp_rm = sub.add_parser("rm", help="Remove saved account copy (keeps active credential untouched)")
+    sp_rm.add_argument("account", help="Exact alias or email")
+    sp_rm.add_argument("--hosts", help="Also remove from comma-separated remote hosts")
+    sp_rm.add_argument("--all-hosts", action="store_true", help="Also remove from all configured remote hosts")
+    sp_rm.set_defaults(func=cmd_rm)
+
+    sp_hosts = sub.add_parser("hosts", help="Manage configured hosts and scan ~/.ssh/config")
+    hosts_sub = sp_hosts.add_subparsers(dest="hosts_cmd", required=False)
+    sp_h_list = hosts_sub.add_parser("list", help="List configured hosts")
+    sp_h_list.add_argument("--json", action="store_true", help="Output JSON")
+    sp_h_list.set_defaults(func=cmd_hosts)
+
+    sp_h_add = hosts_sub.add_parser("add", help="Add or update a configured host")
+    sp_h_add.add_argument("name", help="Canonical host name")
+    sp_h_add.add_argument("--ssh-target", help="SSH Host entry name if different from canonical name")
+    sp_h_add.add_argument("--alias", help="Comma-separated host aliases mapping to this host")
+    sp_h_add.set_defaults(func=cmd_hosts)
+
+    sp_h_rm = hosts_sub.add_parser("rm", help="Remove a remote host from configuration")
+    sp_h_rm.add_argument("name", help="Canonical host name")
+    sp_h_rm.set_defaults(func=cmd_hosts)
+
+    sp_h_scan = hosts_sub.add_parser("scan-ssh", help="List concrete Host entries in ~/.ssh/config")
+    sp_h_scan.add_argument("--json", action="store_true", help="Output JSON")
+    sp_h_scan.set_defaults(func=cmd_hosts)
+    sp_hosts.set_defaults(func=cmd_hosts)
+
+    sp_init = sub.add_parser("init", help="Initialize ~/.config/agy-acct/config.json")
+    sp_init.add_argument("--non-interactive", action="store_true", help="Configure from flags without prompts")
+    sp_init.add_argument("--self-host", help="Canonical name for this machine (default: local)")
+    sp_init.add_argument("--hosts", help="Comma-separated host list")
+    sp_init.add_argument("--launchd-label", help=f"Custom macOS LaunchAgent label (default: {DEFAULT_LAUNCHD_LABEL})")
+    sp_init.set_defaults(func=cmd_init)
+
+    sub.add_parser("help", aliases=["guide"], help="Show command summary and examples")
+    return p
+
+
+def main() -> int:
+    if len(sys.argv) == 2 and sys.argv[1] == "_kc-apply":
+        return _cmd_internal_kc_apply(argparse.Namespace())
+    if len(sys.argv) == 2 and sys.argv[1] == "_setup-aqua":
+        return _cmd_internal_setup_aqua(argparse.Namespace())
+
+    parser = build_parser()
+    args = parser.parse_args()
+    if not getattr(args, "cmd", None) or args.cmd in ("help", "guide"):
+        parser.print_help()
+        return 0
+    try:
+        return args.func(args)
+    except KeyError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+    except ValueError as exc:
+        print(f"Invalid argument: {exc}", file=sys.stderr)
+        return 2
+    except Exception as exc:
+        print(f"Failed: {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

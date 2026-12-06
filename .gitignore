@@ -1,0 +1,31 @@
+# OS & Editor
+.DS_Store
+*.swp
+*.swo
+.vscode/
+.idea/
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.venv/
+
+# Swift / macOS build artifacts
+.build/
+build/
+*.app/
+*.dmg
+DerivedData/
+
+# Credentials, runtime state, and personal configs (NEVER commit these)
+config.json
+hosts.json
+peers.json
+accounts/
+*oauth-token*
+.meta.json
+.kc_*
+.kc.lock
+.self_host

@@ -1,0 +1,204 @@
+# agy-acct
+
+**Multi-account switcher for Antigravity CLI (`agy`) and Antigravity 2.0 across macOS and Linux hosts.**
+
+**English** · [繁體中文](README.zh-TW.md)
+
+---
+
+## Why `agy-acct`?
+
+Switching Google accounts directly inside `agy` with `/logout` revokes active sessions and forces repetitive browser logins across every machine. `agy-acct` backs up native OAuth credentials locally (`0600`) and swaps them cleanly across both **Antigravity CLI (`agy`)** and **Antigravity 2.0** (macOS desktop + Linux SSH remote hubs) — without touching your other machines' login sessions.
+
+### Key Capabilities
+
+- **Zero-config single host**: Works immediately on `local` with no config file required.
+- **Multi-host switching (`set`)**: Switch one host, all hosts, or assign different accounts per host (`local=work dev-linux=personal`) over SSH.
+- **Dual storage synchronization**:
+  - **macOS**: Keeps macOS Keychain (`service="gemini"`, `account="antigravity"`), `antigravity-oauth-token`, and `jetski-standalone-oauth-token` aligned — even over SSH, using an on-demand GUI `Aqua` LaunchAgent so `security(1)` never fails with `User interaction is not allowed`.
+  - **Linux**: Updates both `~/.gemini/antigravity-cli/antigravity-oauth-token` and `~/.gemini/jetski-standalone-oauth-token`, and gracefully stops your own `agy-hub-ssh` `language_server` so the next SSH reconnect picks up the new account.
+- **Safe onboarding without `/logout`**: `agy-acct add <alias>` temporarily hides local credentials, runs official `agy` browser OAuth sign-in, and saves the native token.
+- **JSON-ready APIs**: `list --json`, `status --json`, `all-status --json`, `set --json`, and `hosts list --json` for native GUI frontends.
+
+---
+
+## Architecture
+
+```mermaid
+flowchart LR
+    U["User / GUI"] --> CLI["agy-acct CLI (Python 3.9+ stdlib)"]
+    CLI -->|"Local or SSH (BatchMode)"| MAC["macOS Host"]
+    CLI -->|"SSH (BatchMode + stdin JSON)"| LIN["Linux Remote Host"]
+
+    subgraph MAC ["macOS Host"]
+        direction TB
+        AQUA["Aqua LaunchAgent (on-demand)"] --> KC["macOS Keychain (gemini/antigravity)"]
+        CLI_M["Token Files (0600)"]
+    end
+
+    subgraph LIN ["Linux Remote Host"]
+        direction TB
+        F1["~/.gemini/antigravity-cli/antigravity-oauth-token"]
+        F2["~/.gemini/jetski-standalone-oauth-token"]
+        LS["Stop own agy-hub-ssh language_server"]
+    end
+```
+
+---
+
+## Installation
+
+### Requirements
+
+- Python **3.9+** (standard library only; works out of the box with macOS `/usr/bin/python3`)
+- Official [`agy`](https://antigravity.google) CLI installed on machines where you sign in (`agy-acct add`)
+- Passwordless SSH (`BatchMode=yes`, e.g., SSH keys in `~/.ssh/config`) for multi-host management
+
+### Install the CLI
+
+```sh
+git clone https://github.com/chilung-cgu/agy-acct.git
+cd agy-acct
+./scripts/install-cli.sh
+```
+
+On macOS, pass `--setup-aqua` if you want another Mac to read/write this Mac's Keychain over SSH:
+
+```sh
+./scripts/install-cli.sh --setup-aqua
+```
+
+---
+
+## How to Obtain Auth Credentials Safely (Onboarding)
+
+You **do not** need to extract tokens manually or copy credentials from third-party tools. Each saved account comes directly from the official Antigravity browser OAuth flow:
+
+1. **Install official `agy` CLI** and confirm `agy --version` works on your machine.
+2. **Create your first saved account**:
+   ```sh
+   agy-acct add work
+   ```
+   What happens automatically:
+   - `agy-acct` backs up your currently active local credential (so cancelling restores it safely).
+   - It clears local active storage **without calling `/logout`** (preserving other devices).
+   - It launches official `agy` so you can sign in through Google's browser OAuth screen.
+3. **Exit `agy` once login finishes** (press `Ctrl+D` twice or type `/exit`).
+4. **Verify**:
+   ```sh
+   agy-acct list
+   ```
+   Repeat `agy-acct add personal` for any additional accounts.
+
+> If you are already signed in right now or just re-authenticated inside `Antigravity.app`, run `agy-acct save` (or click **Update Saved Token** in the macOS menu bar app) to capture the fresh token into your saved vault and re-align local credential files automatically.
+
+---
+
+## Multi-Host Setup (Optional)
+
+Single-machine use requires **zero configuration**. To manage multiple Macs and Linux servers:
+
+1. **Run the interactive setup wizard** (scans `~/.ssh/config` automatically):
+   ```sh
+   agy-acct init
+   ```
+   This creates `~/.config/agy-acct/config.json` (`0600`). See [config.example.json](config.example.json) for the JSON schema.
+
+2. **Deploy `agy-acct` and push saved accounts to your remote hosts**:
+   ```sh
+   agy-acct sync --with-script
+   ```
+   On macOS targets, `--with-script` automatically installs and bootstraps the `Aqua` LaunchAgent (`io.github.agy-acct.keychain` by default).
+
+3. **Manage hosts anytime from CLI**:
+   ```sh
+   agy-acct hosts list
+   agy-acct hosts scan-ssh
+   agy-acct hosts add dev-linux --ssh-target dev-box
+   agy-acct hosts rm dev-linux
+   ```
+
+---
+
+## Command Reference
+
+| Command | Purpose | Example |
+| :--- | :--- | :--- |
+| `list` (`ls`) | Show saved aliases, emails, timestamps, hashes | `agy-acct list` |
+| `status` | Inspect current host Keychain / CLI / App2 state | `agy-acct status` |
+| `all-status` | Inspect all configured hosts + overview table | `agy-acct all-status` |
+| `use` | Switch current host only | `agy-acct use work` |
+| `set` | Switch all, subset, or per-host accounts | `agy-acct set local=work dev=personal` |
+| `sync` | Sync saved accounts (keeps newer tokens unless `--force`) | `agy-acct sync --with-script` |
+| `add` | Sign in via official `agy` without `/logout` | `agy-acct add personal --restore-prev` |
+| `save` | Save or update saved copy from active local credential | `agy-acct save [work]` |
+| `rm` | Remove a saved backup copy (keeps active session) | `agy-acct rm personal --all-hosts` |
+| `hosts` | List, add, remove hosts or scan `~/.ssh/config` | `agy-acct hosts list` |
+| `init` | Guided multi-host setup wizard | `agy-acct init` |
+
+Common `set` patterns:
+
+```sh
+# Switch all configured hosts to one account
+agy-acct set work
+
+# Switch specific hosts only
+agy-acct set work --hosts local,dev-linux
+
+# Mix different accounts per host (unspecified hosts stay untouched)
+agy-acct set local=work dev-linux=personal
+
+# Mix specific hosts and apply --default to remaining configured hosts
+agy-acct set local=work --default personal
+```
+
+---
+
+## Security & Known Limitations
+
+- **Never commit credentials**: Stored OAuth refresh tokens live in `~/.gemini/antigravity-cli/accounts/` (`0700` dir, `0600` files) and config lives in `~/.config/agy-acct/config.json` (`0600`). Keep both out of Git repositories.
+- **No CLI secret arguments**: Cross-host sync sends tokens over SSH `stdin` (`0600` atomic temp files) rather than shell command arguments.
+- **macOS `Antigravity.app` restart**: Desktop `Antigravity.app` caches auth in memory until restarted. Switching credentials updates Keychain/token files immediately for `agy` CLI and warns you to reopen `Antigravity.app` with `Cmd+Q` (or pass `--restart-app`, which automatically refuses to kill an active AI agent window).
+- **Upstream storage format**: Relies on Antigravity's local Keychain (`gemini`/`antigravity`) and JSON token file schema; future upstream auth changes may require updates.
+
+---
+
+## macOS Menu Bar App (`AgyAcct.app`)
+
+`macos/` provides a native macOS menu bar GUI built with **SwiftPM + AppKit `NSStatusItem` + floating translucent `NSPanel` + SwiftUI** (no Dock icon, no Electron).
+
+- **Refreshes on panel open or manual click**: No background SSH polling; if a host fails refresh, the last known reading is preserved with a `CACHED` badge.
+- **Official OAuth onboarding**: Adding an account opens Terminal with `agy-acct add <alias>` (never calls `/logout`).
+- **Compiles without Xcode**: Uses Apple Swift Command Line Tools (`xcode-select --install`).
+
+### Build & Launch Locally
+
+```sh
+./scripts/build-app.sh
+open build/AgyAcct.app
+```
+
+To install into `/Applications`:
+
+```sh
+cp -R build/AgyAcct.app /Applications/
+```
+
+> **Note on code signing**: `scripts/build-app.sh` applies a local ad-hoc signature (`codesign --sign -`). Distributed prebuilt DMGs are not included; building from source on your own Mac avoids paid Apple Developer notarization prompts.
+
+---
+
+## Development & Tests
+
+Run all isolated CLI and Swift tests (never touches `~/.gemini`, `~/.config`, or Keychain):
+
+```sh
+python3 -m unittest discover -s tests -v
+cd macos && swift test
+# If using Apple Command Line Tools without Xcode and TestingMacros is not found:
+# swift test -Xswiftc -plugin-path -Xswiftc /Library/Developer/CommandLineTools/usr/lib/swift/host/plugins/testing
+```
+
+## License
+
+[MIT](LICENSE)

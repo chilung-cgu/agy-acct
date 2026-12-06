@@ -1,0 +1,351 @@
+from __future__ import annotations
+
+import contextlib
+import importlib.machinery
+import importlib.util
+import io
+import json
+import os
+import stat
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+CLI_PATH = REPO_ROOT / "cli" / "agy-acct"
+
+
+def _load_cli_in_temp_home(tmp_home: str):
+    os.environ["HOME"] = tmp_home
+    os.environ["XDG_CONFIG_HOME"] = str(Path(tmp_home) / ".config")
+    os.environ.pop("AGY_ACCT_CONFIG", None)
+    os.environ.pop("SSH_CONNECTION", None)
+    os.environ.pop("SSH_TTY", None)
+    loader = importlib.machinery.SourceFileLoader("agy_acct_test_mod", str(CLI_PATH))
+    spec = importlib.util.spec_from_loader("agy_acct_test_mod", loader)
+    assert spec is not None
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+class TestAgyAcctCli(unittest.TestCase):
+    def setUp(self) -> None:
+        self._orig_env = os.environ.copy()
+        self._tmp = tempfile.TemporaryDirectory(prefix="agy-acct-unit-")
+        self.tmp_path = Path(self._tmp.name)
+        self.mod = _load_cli_in_temp_home(self._tmp.name)
+
+        # Strict isolation invariant checks
+        self.assertEqual(str(Path.home()), self._tmp.name)
+        for p in (
+            self.mod.ACCOUNTS_DIR,
+            self.mod.META_FILE,
+            self.mod.ACTIVE_TOKEN_FILE,
+            self.mod.APP2_TOKEN_FILE,
+            self.mod.config_file_path(),
+            self.mod.launchd_kc_plist_path(),
+        ):
+            self.assertTrue(
+                str(p).startswith(self._tmp.name),
+                f"Path leaked outside isolated temp HOME: {p}",
+            )
+
+    def tearDown(self) -> None:
+        os.environ.clear()
+        os.environ.update(self._orig_env)
+        self._tmp.cleanup()
+
+    def _seed_accounts(self) -> None:
+        self.mod.ensure_accounts_dir()
+        rows = [
+            ("work", "work@example.com", "rt-work", "2026-11-13T02:08:22Z"),
+            ("personal", "personal@example.com", "rt-personal", "2026-11-13T08:10:59+00:00"),
+            ("backup", "backup@example.com", "rt-backup", None),
+        ]
+        meta = {}
+        for alias, email, rt, ts in rows:
+            self.mod.write_secret_json(
+                self.mod.ACCOUNTS_DIR / f"{alias}.json",
+                {"auth_method": "consumer", "id_token_email": email, "token": {"refresh_token": rt}},
+            )
+            if ts is not None:
+                meta[alias] = {"email": email, "updated_at": ts}
+        self.mod.save_meta(meta)
+
+    def test_zero_config_defaults(self) -> None:
+        self.assertFalse(self.mod.config_file_path().exists())
+        self.assertEqual(self.mod.self_host(), "local")
+        self.assertEqual(self.mod.load_hosts(None), ["local"])
+        self.assertEqual(self.mod.configured_launchd_label(), "io.github.agy-acct.keychain")
+
+    def test_scan_ssh_and_hosts_management(self) -> None:
+        ssh_dir = self.tmp_path / ".ssh"
+        ssh_dir.mkdir(parents=True)
+        (ssh_dir / "config").write_text(
+            "# comment\n"
+            "Host *\n  ServerAliveInterval 60\n"
+            "Host workstation dev-linux\n  User ubuntu\n"
+            "Host *.internal !bastion\n  User ops\n"
+            "Host buildbox\n  HostName 10.0.0.5\n",
+            encoding="utf-8",
+        )
+        found = self.mod.parse_ssh_config_hosts()
+        self.assertEqual(found, ["workstation", "dev-linux", "buildbox"])
+
+        ns_add = type("A", (), {"hosts_cmd": "add", "name": "workstation", "ssh_target": "workstation-ssh", "alias": "ws,mac-ws"})()
+        self.assertEqual(self.mod.cmd_hosts(ns_add), 0)
+        self.assertEqual(self.mod.normalize_host("WS"), "workstation")
+        self.assertEqual(self.mod.ssh_target_for("ws"), "workstation-ssh")
+        self.assertIn("workstation", self.mod.load_hosts(None))
+
+        with self.assertRaises(ValueError):
+            self.mod.cmd_hosts(type("A", (), {"hosts_cmd": "rm", "name": "local"})())
+
+        self.assertEqual(self.mod.cmd_hosts(type("A", (), {"hosts_cmd": "rm", "name": "workstation"})()), 0)
+        self.assertNotIn("workstation", self.mod.load_hosts(None))
+
+    def test_init_non_interactive(self) -> None:
+        ns = type(
+            "A",
+            (),
+            {
+                "non_interactive": True,
+                "self_host": "macbook",
+                "hosts": "workstation,dev-linux",
+                "launchd_label": "io.example.agy-acct.kc",
+            },
+        )()
+        self.assertEqual(self.mod.cmd_init(ns), 0)
+        cfg = self.mod.load_config()
+        self.assertEqual(cfg["self_host"], "macbook")
+        self.assertEqual(cfg["hosts"], ["macbook", "workstation", "dev-linux"])
+        self.assertEqual(cfg["launchd_label"], "io.example.agy-acct.kc")
+        self.assertEqual(self.mod.self_host(), "macbook")
+
+    def test_list_and_json_markers(self) -> None:
+        self._seed_accounts()
+        active_exact = {"id_token_email": "work@example.com", "token": {"refresh_token": "rt-work"}}
+        buf = io.StringIO()
+        with mock.patch.object(self.mod, "read_active_credential", return_value=active_exact):
+            with contextlib.redirect_stdout(buf):
+                self.assertEqual(self.mod.cmd_list(type("A", (), {"json": False})()), 0)
+        out = buf.getvalue()
+        self.assertIn("UPDATED", out)
+        self.assertIn("RT_HASH", out)
+        self.assertNotIn("PLAN", out)
+        self.assertNotIn("SOURCE", out)
+        self.assertIn("*  work", out)
+
+        buf_tilde = io.StringIO()
+        active_diff_rt = {"id_token_email": "work@example.com", "token": {"refresh_token": "rt-other"}}
+        with mock.patch.object(self.mod, "read_active_credential", return_value=active_diff_rt):
+            with contextlib.redirect_stdout(buf_tilde):
+                self.assertEqual(self.mod.cmd_list(type("A", (), {"json": True})()), 0)
+        parsed = json.loads(buf_tilde.getvalue())
+        by_alias = {x["alias"]: x for x in parsed}
+        self.assertTrue(by_alias["work"]["active"])
+        self.assertFalse(by_alias["work"]["active_exact"])
+        self.assertRegex(by_alias["backup"]["updated_display"], r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}$")
+
+    def test_set_assignment_parser(self) -> None:
+        self._seed_accounts()
+        cfg = self.mod.load_config()
+        cfg["hosts"] = ["local", "workstation", "dev-linux"]
+        cfg["host_aliases"] = {"mbp": "local"}
+        self.mod.save_config(cfg)
+
+        uni = self.mod._parse_set_assignments(["work"], None, ["local", "workstation"])
+        self.assertEqual([(h, a[0]) for h, a in uni], [("local", "work"), ("workstation", "work")])
+
+        mix = self.mod._parse_set_assignments(["mbp=work,dev-linux=personal"], "backup", ["local", "workstation", "dev-linux"])
+        self.assertEqual(
+            {h: a[0] for h, a in mix},
+            {"local": "work", "workstation": "backup", "dev-linux": "personal"},
+        )
+
+        for bad in (
+            (["work"], "personal", ["local"]),
+            (["mbp=work", "local=personal"], None, ["local"]),
+            (["work", "dev-linux=personal"], None, ["local", "dev-linux"]),
+            (["-oProxyCommand=x=work"], None, ["local"]),
+        ):
+            with self.assertRaises(ValueError):
+                self.mod._parse_set_assignments(*bad)
+
+    def test_status_note_vs_warning(self) -> None:
+        t1 = {"id_token_email": "work@example.com", "token": {"refresh_token": "rt-1"}}
+        t2 = {"id_token_email": "work@example.com", "token": {"refresh_token": "rt-2"}}
+        t3 = {"id_token_email": "personal@example.com", "token": {"refresh_token": "rt-3"}}
+        with mock.patch.object(self.mod, "is_macos", return_value=False), \
+             mock.patch.object(self.mod, "find_linux_ssh_ls", return_value=[]):
+            self.mod.write_secret_json(self.mod.ACTIVE_TOKEN_FILE, t1)
+            self.mod.write_secret_json(self.mod.APP2_TOKEN_FILE, t2)
+            b1 = io.StringIO()
+            with contextlib.redirect_stdout(b1):
+                rc1 = self.mod.cmd_status(type("A", (), {"json": False})())
+            self.assertEqual(rc1, 0)
+            self.assertIn("NOTE", b1.getvalue())
+            self.assertNotIn("WARNING", b1.getvalue())
+
+            self.mod.write_secret_json(self.mod.APP2_TOKEN_FILE, t3)
+            b2 = io.StringIO()
+            with contextlib.redirect_stdout(b2):
+                rc2 = self.mod.cmd_status(type("A", (), {"json": False})())
+            self.assertEqual(rc2, 2)
+            self.assertIn("WARNING", b2.getvalue())
+
+    def test_rm_requires_exact_match(self) -> None:
+        self._seed_accounts()
+        with self.assertRaises(KeyError):
+            self.mod.resolve_exact_account("back")
+
+        self.mod.write_secret_json(
+            self.mod.ACTIVE_TOKEN_FILE,
+            {"id_token_email": "backup@example.com", "token": {"refresh_token": "rt-backup"}},
+        )
+        with mock.patch.object(self.mod, "read_active_credential", return_value={"id_token_email": "backup@example.com", "token": {"refresh_token": "rt-backup"}}):
+            rc = self.mod.cmd_rm(type("A", (), {"account": "backup", "hosts": None, "all_hosts": False})())
+        self.assertEqual(rc, 0)
+        self.assertFalse((self.mod.ACCOUNTS_DIR / "backup.json").exists())
+        self.assertTrue(self.mod.ACTIVE_TOKEN_FILE.exists())
+
+    def test_remote_sync_py_timestamp_and_force(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="agy-acct-remote-") as rtmp:
+            renv = dict(os.environ, HOME=rtmp)
+            payload_1 = {
+                "force": False,
+                "items": [{
+                    "alias": "work",
+                    "token": {"id_token_email": "work@example.com", "token": {"refresh_token": "rt-new"}},
+                    "meta": {"email": "work@example.com", "updated_at": "2026-12-01T00:00:00Z"},
+                }],
+            }
+            p1 = subprocess.run([sys.executable, "-c", self.mod.REMOTE_SYNC_PY], input=json.dumps(payload_1), text=True, capture_output=True, env=renv, check=True)
+            self.assertEqual(json.loads(p1.stdout)["results"], {"work": "synced"})
+
+            p2 = subprocess.run([sys.executable, "-c", self.mod.REMOTE_SYNC_PY], input=json.dumps(payload_1), text=True, capture_output=True, env=renv, check=True)
+            self.assertEqual(json.loads(p2.stdout)["results"], {"work": "up-to-date"})
+
+            payload_old = {
+                "force": False,
+                "items": [{
+                    "alias": "work",
+                    "token": {"id_token_email": "work@example.com", "token": {"refresh_token": "rt-old"}},
+                    "meta": {"email": "work@example.com", "updated_at": "2026-11-01T00:00:00Z"},
+                }],
+            }
+            p3 = subprocess.run([sys.executable, "-c", self.mod.REMOTE_SYNC_PY], input=json.dumps(payload_old), text=True, capture_output=True, env=renv, check=True)
+            self.assertEqual(json.loads(p3.stdout)["results"], {"work": "kept-newer"})
+
+            payload_old["force"] = True
+            p4 = subprocess.run([sys.executable, "-c", self.mod.REMOTE_SYNC_PY], input=json.dumps(payload_old), text=True, capture_output=True, env=renv, check=True)
+            self.assertEqual(json.loads(p4.stdout)["results"], {"work": "synced"})
+
+    def test_linux_dual_token_and_aqua_ipc(self) -> None:
+        with mock.patch.object(self.mod, "is_macos", return_value=False):
+            self.mod.write_active_credential({"auth_method": "consumer", "id_token_email": "a@b.c", "token": {"refresh_token": "r1"}})
+            self.assertEqual(stat.S_IMODE(self.mod.ACTIVE_TOKEN_FILE.stat().st_mode), 0o600)
+            self.assertEqual(stat.S_IMODE(self.mod.APP2_TOKEN_FILE.stat().st_mode), 0o600)
+            self.mod.delete_active_credential_only_local()
+            self.assertFalse(self.mod.ACTIVE_TOKEN_FILE.exists())
+            self.assertFalse(self.mod.APP2_TOKEN_FILE.exists())
+
+        plist_xml = self.mod._launchd_kc_plist_content()
+        self.assertIn("<string>io.github.agy-acct.keychain</string>", plist_xml)
+        self.assertIn("<key>ThrottleInterval</key>", plist_xml)
+        self.assertIn("<integer>0</integer>", plist_xml)
+        self.assertIn("<string>_kc-apply</string>", plist_xml)
+
+        store = {}
+        def fake_w(payload):
+            store["raw"] = "go-keyring-base64:mock"
+            store["obj"] = payload
+        def fake_r():
+            return (store["raw"], 0, "") if "raw" in store else (None, 44, "not found")
+        def fake_d():
+            store.clear()
+
+        with mock.patch.object(self.mod, "_write_keychain_direct", side_effect=fake_w), \
+             mock.patch.object(self.mod, "_read_keychain_direct", side_effect=fake_r), \
+             mock.patch.object(self.mod, "_delete_keychain_direct", side_effect=fake_d):
+            self.mod.write_secret_json(self.mod.KC_REQ_FILE, {"nonce": "n1", "op": "write", "payload": {"id_token_email": "x@y.z"}})
+            self.assertEqual(self.mod._cmd_internal_kc_apply(None), 0)
+            self.assertTrue(json.loads(self.mod.KC_RESP_FILE.read_text())["ok"])
+
+            self.mod.write_secret_json(self.mod.KC_REQ_FILE, {"nonce": "n2", "op": "read"})
+            self.assertEqual(self.mod._cmd_internal_kc_apply(None), 0)
+            r2 = json.loads(self.mod.KC_RESP_FILE.read_text())
+            self.assertTrue(r2["ok"] and r2["found"])
+
+            self.mod.write_secret_json(self.mod.KC_REQ_FILE, {"nonce": "n3", "op": "delete"})
+            self.assertEqual(self.mod._cmd_internal_kc_apply(None), 0)
+            self.assertEqual(store, {})
+
+    def test_help_clean_and_deidentified(self) -> None:
+        help_txt = self.mod.build_parser().format_help()
+        for hidden in ("_kc-apply", "_setup-aqua", "==SUPPRESS=="):
+            self.assertNotIn(hidden, help_txt)
+        for cmd in ("list", "status", "all-status", "use", "set", "sync", "add", "save", "rm", "hosts", "init"):
+            self.assertIn(cmd, help_txt)
+
+        defaults = self.mod.default_config()
+        self.assertEqual(defaults["hosts"], ["local"])
+        self.assertEqual(defaults["launchd_label"], "io.github.agy-acct.keychain")
+
+        for target_file in (CLI_PATH, REPO_ROOT / "config.example.json"):
+            content = target_file.read_text(encoding="utf-8")
+            self.assertNotIn("/Users/", content, f"Hardcoded /Users/ path in {target_file}")
+            self.assertNotIn("@gmail.com", content.lower(), f"Hardcoded personal email in {target_file}")
+
+    def test_keychain_missing_email_inference_and_save(self) -> None:
+        self._seed_accounts()
+        old_tok = {"auth_method": "consumer", "id_token_email": "work@example.com", "token": {"refresh_token": "rt-work"}}
+        fresh_kc = {"auth_method": "consumer", "token": {"refresh_token": "rt-fresh-reauth"}, "writer_id": "app2"}
+        self.mod.write_secret_json(self.mod.ACTIVE_TOKEN_FILE, old_tok)
+        self.mod.APP2_STORAGE_FILE.parent.mkdir(parents=True, exist_ok=True)
+        self.mod.APP2_STORAGE_FILE.write_text(
+            json.dumps({"agy.onboarding.lastLoginUsername": "work@example.com"}),
+            encoding="utf-8",
+        )
+
+        written_kc: list[dict] = []
+        with mock.patch.object(self.mod, "is_macos", return_value=True), \
+             mock.patch.object(self.mod, "read_keychain_with_status", return_value=(fresh_kc, None)), \
+             mock.patch.object(self.mod, "read_keychain_credential", return_value=fresh_kc), \
+             mock.patch.object(self.mod, "find_macos_antigravity_pids", return_value=[9999]), \
+             mock.patch.object(self.mod, "write_keychain_credential", side_effect=lambda p: written_kc.append(p)):
+            st = self.mod.collect_status_data()
+            self.assertEqual(st["active_email"], "work@example.com")
+            self.assertEqual(st["kc_email"], "work@example.com")
+            self.assertEqual(st["rt_hash"], self.mod.token_hash(fresh_kc))
+            self.assertEqual(st["saved_alias"], "work")
+            self.assertTrue(st["can_update_saved"])
+            self.assertEqual(st["warnings"], [])
+            self.assertTrue(any("agy-acct save" in n for n in st["notes"]))
+
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc = self.mod.cmd_save(type("A", (), {"alias": None, "email": None, "json": True})())
+            self.assertEqual(rc, 0)
+            res = json.loads(buf.getvalue())
+            self.assertEqual(res["alias"], "work")
+            self.assertEqual(res["email"], "work@example.com")
+            self.assertEqual(res["rt_hash"], self.mod.token_hash(fresh_kc))
+
+        saved_obj = json.loads((self.mod.ACCOUNTS_DIR / "work.json").read_text(encoding="utf-8"))
+        self.assertEqual(saved_obj["id_token_email"], "work@example.com")
+        self.assertEqual(saved_obj["token"]["refresh_token"], "rt-fresh-reauth")
+        self.assertEqual(len(written_kc), 1)
+        self.assertEqual(written_kc[0]["id_token_email"], "work@example.com")
+        self.assertEqual(
+            json.loads(self.mod.APP2_TOKEN_FILE.read_text(encoding="utf-8"))["token"]["refresh_token"],
+            "rt-fresh-reauth",
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()

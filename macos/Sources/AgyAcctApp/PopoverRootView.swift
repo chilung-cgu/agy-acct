@@ -1,0 +1,567 @@
+import AgyAcctCore
+import AppKit
+import SwiftUI
+
+enum MainTab: String, CaseIterable, Identifiable {
+    case hosts = "Hosts"
+    case accounts = "Accounts"
+    case settings = "Settings"
+
+    var id: String { rawValue }
+}
+
+struct VisualEffectBackground: NSViewRepresentable {
+    var material: NSVisualEffectView.Material = .popover
+    var blendingMode: NSVisualEffectView.BlendingMode = .behindWindow
+
+    func makeNSView(context: Context) -> NSVisualEffectView {
+        let view = NSVisualEffectView()
+        view.material = material
+        view.blendingMode = blendingMode
+        view.state = .active
+        return view
+    }
+
+    func updateNSView(_ nsView: NSVisualEffectView, context: Context) {
+        nsView.material = material
+        nsView.blendingMode = blendingMode
+    }
+}
+
+@MainActor
+@Observable
+final class PopoverFormModel {
+    var selectedTab: MainTab = .hosts
+    var bulkAlias: String = ""
+    var newAlias: String = ""
+    var restorePrevOnAdd: Bool = true
+    var confirmDeleteAlias: String? = nil
+    var newHostName: String = ""
+    var newHostSshTarget: String = ""
+}
+
+struct PopoverRootView: View {
+    @Bindable var state: AppState
+    @Bindable var form: PopoverFormModel
+    let onClose: () -> Void
+    let onQuit: () -> Void
+
+    var body: some View {
+        ZStack {
+            VisualEffectBackground(material: .popover, blendingMode: .behindWindow)
+
+            VStack(spacing: 10) {
+                headerBar
+                if let banner = state.bannerMessage {
+                    bannerView(text: banner, isError: state.bannerIsError)
+                }
+
+                Picker("", selection: $form.selectedTab) {
+                    ForEach(MainTab.allCases) { tab in
+                        Text(tab.rawValue).tag(tab)
+                    }
+                }
+                .pickerStyle(.segmented)
+
+                Group {
+                    switch form.selectedTab {
+                    case .hosts:
+                        hostsTab
+                    case .accounts:
+                        accountsTab
+                    case .settings:
+                        settingsTab
+                    }
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+            .padding(14)
+        }
+        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .strokeBorder(Color.primary.opacity(0.14), lineWidth: 1)
+        )
+        .onChange(of: state.accounts) { _, newValue in
+            if form.bulkAlias.isEmpty, let first = newValue.first {
+                form.bulkAlias = first.alias
+            }
+        }
+        .onChange(of: form.selectedTab) { _, tab in
+            if tab == .settings {
+                Task { await state.scanSsh() }
+            }
+        }
+    }
+
+    private var headerBar: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "person.2.circle.fill")
+                .font(.title3)
+                .foregroundStyle(.tint)
+
+            VStack(alignment: .leading, spacing: 1) {
+                Text("agy-acct")
+                    .font(.headline)
+                if let updated = state.lastUpdated {
+                    Text("Updated \(updated.formatted(date: .omitted, time: .shortened))")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                } else {
+                    Text("Antigravity Switcher")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+            Spacer()
+
+            Menu {
+                Button("Sync Accounts") {
+                    Task { await state.syncAll(withScript: false) }
+                }
+                Button("Sync Script & Accounts") {
+                    Task { await state.syncAll(withScript: true) }
+                }
+            } label: {
+                Image(systemName: "arrow.triangle.2.circlepath")
+            }
+            .menuStyle(.borderlessButton)
+            .fixedSize()
+            .help("Sync to remote hosts")
+            .disabled(state.isLoading || state.busyTarget != nil)
+
+            Button {
+                Task { await state.refreshAll() }
+            } label: {
+                if state.isLoading {
+                    ProgressView()
+                        .controlSize(.small)
+                        .frame(width: 16, height: 16)
+                } else {
+                    Image(systemName: "arrow.clockwise")
+                }
+            }
+            .buttonStyle(.borderless)
+            .help("Refresh all hosts")
+            .disabled(state.isLoading)
+
+            Button {
+                onQuit()
+            } label: {
+                Image(systemName: "power")
+                    .foregroundStyle(.secondary)
+            }
+            .buttonStyle(.borderless)
+            .help("Quit AgyAcct")
+        }
+    }
+
+    private func bannerView(text: String, isError: Bool) -> some View {
+        HStack(alignment: .top, spacing: 8) {
+            Image(systemName: isError ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
+                .foregroundStyle(isError ? .orange : .green)
+                .font(.caption)
+            Text(text)
+                .font(.caption)
+                .lineLimit(3)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            Button {
+                state.clearBanner()
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+            .buttonStyle(.borderless)
+        }
+        .padding(8)
+        .background(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .fill((isError ? Color.orange : Color.green).opacity(0.12))
+        )
+    }
+
+    // MARK: - Hosts Tab
+
+    private var hostsTab: some View {
+        VStack(spacing: 10) {
+            if !state.accounts.isEmpty {
+                HStack(spacing: 8) {
+                    Text("Switch All")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+
+                    Picker("", selection: $form.bulkAlias) {
+                        ForEach(state.accounts) { acct in
+                            Text(acct.alias).tag(acct.alias)
+                        }
+                    }
+                    .labelsHidden()
+                    .frame(maxWidth: .infinity)
+
+                    Button("Apply") {
+                        let target = form.bulkAlias.isEmpty ? (state.accounts.first?.alias ?? "") : form.bulkAlias
+                        guard !target.isEmpty else { return }
+                        Task { await state.switchAllHosts(to: target) }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                    .disabled(state.busyTarget != nil || state.accounts.isEmpty)
+                }
+                .padding(8)
+                .background(cardBackground)
+            }
+
+            if state.hostStatuses.isEmpty && !state.isLoading {
+                Spacer()
+                ContentUnavailableView(
+                    "No Host Data",
+                    systemImage: "desktopcomputer",
+                    description: Text("Click Refresh or add an account in the Accounts tab.")
+                )
+                Spacer()
+            } else {
+                ScrollView {
+                    LazyVStack(spacing: 8) {
+                        ForEach(state.hostStatuses) { host in
+                            hostCard(host)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func hostCard(_ host: HostStatus) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 6) {
+                Circle()
+                    .fill(statusColor(for: host))
+                    .frame(width: 8, height: 8)
+
+                Text(host.host)
+                    .font(.subheadline.weight(.semibold))
+
+                Text(host.sshTarget == nil ? "THIS MAC" : "SSH")
+                    .font(.caption2.weight(.medium))
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 1)
+                    .background(Capsule().fill(Color.secondary.opacity(0.16)))
+
+                if host.stalePreserved {
+                    Text("CACHED")
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(.orange)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1)
+                        .background(Capsule().fill(Color.orange.opacity(0.15)))
+                }
+
+                Spacer()
+
+                if state.busyTarget == host.host || state.busyTarget == "ALL" {
+                    ProgressView().controlSize(.small)
+                } else if !state.accounts.isEmpty {
+                    Menu {
+                        ForEach(state.accounts) { acct in
+                            Button {
+                                Task { await state.switchHost(host.host, to: acct.alias) }
+                            } label: {
+                                if host.activeEmail?.lowercased() == acct.email.lowercased() && host.rtHash == acct.rtHash {
+                                    Label(acct.alias, systemImage: "checkmark")
+                                } else {
+                                    Text("\(acct.alias) (\(acct.email))")
+                                }
+                            }
+                        }
+                    } label: {
+                        Text("Switch")
+                            .font(.caption)
+                    }
+                    .menuStyle(.borderlessButton)
+                    .fixedSize()
+                }
+            }
+
+            HStack {
+                Text(host.activeEmail ?? "(signed out)")
+                    .font(.callout)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                Spacer()
+                Text(host.rtHash)
+                    .font(.caption.monospaced())
+                    .foregroundStyle(.secondary)
+            }
+
+            if !host.app2Runtime.isEmpty {
+                Text(host.app2Runtime)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+            }
+
+            ForEach(host.warnings, id: \.self) { warn in
+                Text("Warning: \(warn)")
+                    .font(.caption2)
+                    .foregroundStyle(.red)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            ForEach(host.notes, id: \.self) { note in
+                Text(note)
+                    .font(.caption2)
+                    .foregroundStyle(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            if host.sshTarget == nil && host.canUpdateSaved {
+                Button(host.savedAlias.map { "Update Saved Token (\($0))" } ?? "Save Current Account") {
+                    Task { await state.captureLocalToken(alias: host.savedAlias) }
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.mini)
+                .disabled(state.busyTarget != nil)
+            }
+
+            if host.needsLocalAppReopen {
+                HStack {
+                    if state.isInsideAgentSession {
+                        Text("Agent session active: reopen Antigravity.app manually (Cmd+Q).")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    } else {
+                        Button("Reopen Antigravity.app") {
+                            let targetAcct = host.activeEmail ?? (state.accounts.first?.alias ?? "")
+                            guard !targetAcct.isEmpty else { return }
+                            Task { await state.reopenLocalAntigravityApp(forAccount: targetAcct) }
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
+                    }
+                }
+            }
+        }
+        .padding(10)
+        .background(cardBackground)
+    }
+
+    private func statusColor(for host: HostStatus) -> Color {
+        if !host.reachable || !host.warnings.isEmpty {
+            return host.stalePreserved ? .orange : .red
+        }
+        if !host.notes.isEmpty {
+            return .yellow
+        }
+        return .green
+    }
+
+    // MARK: - Accounts Tab
+
+    private var accountsTab: some View {
+        VStack(spacing: 10) {
+            VStack(alignment: .leading, spacing: 6) {
+                Text("Add Account (Official Browser OAuth)")
+                    .font(.subheadline.weight(.semibold))
+                Text("Opens Terminal and runs `agy-acct add` without calling `/logout`.")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+
+                HStack(spacing: 6) {
+                    TextField("Alias (e.g. work)", text: $form.newAlias)
+                        .textFieldStyle(.roundedBorder)
+                    Button("Sign In") {
+                        let alias = form.newAlias
+                        Task { await state.startAddAccount(alias: alias, restorePrev: form.restorePrevOnAdd) }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                    .disabled(form.newAlias.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+
+                Toggle("Restore current active account after saving", isOn: $form.restorePrevOnAdd)
+                    .font(.caption)
+                    .toggleStyle(.checkbox)
+            }
+            .padding(10)
+            .background(cardBackground)
+
+            if state.accounts.isEmpty {
+                Spacer()
+                ContentUnavailableView(
+                    "No Saved Accounts",
+                    systemImage: "person.crop.circle.badge.plus",
+                    description: Text("Add an alias above to sign in via official Google OAuth.")
+                )
+                Spacer()
+            } else {
+                ScrollView {
+                    LazyVStack(spacing: 6) {
+                        ForEach(state.accounts) { acct in
+                            HStack(spacing: 8) {
+                                Text(acct.activeExact ? "*" : (acct.active ? "~" : " "))
+                                    .font(.body.monospaced().bold())
+                                    .foregroundStyle(acct.activeExact ? .green : .orange)
+                                    .frame(width: 14)
+
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(acct.alias)
+                                        .font(.subheadline.weight(.medium))
+                                    Text("\(acct.email) · \(acct.updatedDisplay)")
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                        .truncationMode(.middle)
+                                }
+
+                                Spacer()
+
+                                Text(acct.rtHash)
+                                    .font(.caption2.monospaced())
+                                    .foregroundStyle(.secondary)
+
+                                if form.confirmDeleteAlias == acct.alias {
+                                    Button("Confirm") {
+                                        form.confirmDeleteAlias = nil
+                                        Task { await state.removeAccount(alias: acct.alias, allHosts: false) }
+                                    }
+                                    .buttonStyle(.borderedProminent)
+                                    .tint(.red)
+                                    .controlSize(.mini)
+
+                                    Button("Cancel") {
+                                        form.confirmDeleteAlias = nil
+                                    }
+                                    .buttonStyle(.borderless)
+                                    .font(.caption2)
+                                } else {
+                                    Button {
+                                        form.confirmDeleteAlias = acct.alias
+                                    } label: {
+                                        Image(systemName: "trash")
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    .buttonStyle(.borderless)
+                                    .help("Remove saved account backup")
+                                }
+                            }
+                            .padding(8)
+                            .background(cardBackground)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // MARK: - Settings Tab
+
+    private var settingsTab: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 10) {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("Configured Hosts")
+                        .font(.subheadline.weight(.semibold))
+                    ForEach(state.configuredHosts) { h in
+                        HStack {
+                            Text(h.host)
+                                .font(.callout.weight(.medium))
+                            Text(h.isSelf ? "(this machine)" : "ssh: \(h.sshTarget ?? h.host)")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                            if !h.isSelf {
+                                Button {
+                                    Task { await state.removeHost(name: h.host) }
+                                } label: {
+                                    Image(systemName: "minus.circle")
+                                        .foregroundStyle(.red)
+                                }
+                                .buttonStyle(.borderless)
+                            }
+                        }
+                    }
+                }
+                .padding(10)
+                .background(cardBackground)
+
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("Add Host")
+                        .font(.subheadline.weight(.semibold))
+                    HStack(spacing: 6) {
+                        TextField("Host name", text: $form.newHostName)
+                            .textFieldStyle(.roundedBorder)
+                        TextField("SSH target (opt.)", text: $form.newHostSshTarget)
+                            .textFieldStyle(.roundedBorder)
+                        Button("Add") {
+                            let n = form.newHostName
+                            let s = form.newHostSshTarget
+                            form.newHostName = ""
+                            form.newHostSshTarget = ""
+                            Task { await state.addHost(name: n, sshTarget: s.isEmpty ? nil : s) }
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                        .disabled(form.newHostName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    }
+                }
+                .padding(10)
+                .background(cardBackground)
+
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        Text("Discovered in ~/.ssh/config")
+                            .font(.subheadline.weight(.semibold))
+                        Spacer()
+                        Button("Scan") {
+                            Task { await state.scanSsh() }
+                        }
+                        .controlSize(.mini)
+                    }
+
+                    if state.sshCandidates.isEmpty {
+                        Text("No concrete Host entries found.")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    } else {
+                        ForEach(state.sshCandidates) { cand in
+                            HStack {
+                                Text(cand.host)
+                                    .font(.caption)
+                                Spacer()
+                                if cand.configured {
+                                    Text("Configured")
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                } else {
+                                    Button("+ Add") {
+                                        Task { await state.addHost(name: cand.host, sshTarget: nil) }
+                                    }
+                                    .controlSize(.mini)
+                                }
+                            }
+                        }
+                    }
+                }
+                .padding(10)
+                .background(cardBackground)
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("CLI: \(state.cliPath ?? "not found")")
+                    Text("Config: \(state.configPath.isEmpty ? "~/.config/agy-acct/config.json" : state.configPath)")
+                }
+                .font(.caption2.monospaced())
+                .foregroundStyle(.secondary)
+                .padding(.horizontal, 4)
+            }
+        }
+    }
+
+    private var cardBackground: some View {
+        RoundedRectangle(cornerRadius: 10, style: .continuous)
+            .fill(Color.primary.opacity(0.05))
+    }
+}
