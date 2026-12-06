@@ -15,6 +15,7 @@ __pycache__/
 # Swift / macOS build artifacts
 .build/
 build/
+dist/
 *.app/
 *.dmg
 DerivedData/

@@ -1,0 +1,99 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to build and publish (e.g. v0.1.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Build & Publish macOS Universal Release
+    runs-on: macos-15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Determine release tag
+        id: meta
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="${{ inputs.tag }}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          case "${TAG}" in
+            v*) ;;
+            *) TAG="v${TAG}" ;;
+          esac
+          echo "tag=${TAG}" >> "${GITHUB_OUTPUT}"
+
+      - name: Run Python CLI unit tests
+        run: python3 -m unittest discover -s tests -v
+
+      - name: Run Swift Core unit tests
+        working-directory: macos
+        run: swift test
+
+      - name: Package release artifacts
+        run: ./scripts/package-release.sh "${{ steps.meta.outputs.tag }}"
+
+      - name: Write release notes
+        run: |
+          TAG="${{ steps.meta.outputs.tag }}"
+          cat > dist/RELEASE_NOTES.md <<EOF
+          ## AgyAcct ${TAG}
+
+          Multi-account switcher CLI and native macOS menu bar app for Antigravity CLI (\`agy\`) and Antigravity 2.0.
+
+          ### Downloads
+          - **\`AgyAcct-${TAG}-macos-universal.dmg\`** / **\`.zip\`** — Native macOS 14+ Menu Bar App (Apple Silicon + Intel Universal Binary, bundles the \`agy-acct\` CLI inside the app bundle).
+          - **\`agy-acct-${TAG}-cli.tar.gz\`** — Cross-platform CLI archive for Linux remote hosts or CLI-only macOS setups.
+          - **\`SHA256SUMS.txt\`** — SHA-256 checksums for all release archives.
+
+          ### First-Launch Note (macOS Gatekeeper)
+          \`AgyAcct.app\` is ad-hoc signed rather than notarized with a paid Apple Developer ID. After dragging \`AgyAcct.app\` to \`/Applications\`, remove the quarantine attribute once before opening:
+
+          \`\`\`bash
+          xattr -dr com.apple.quarantine /Applications/AgyAcct.app
+          open /Applications/AgyAcct.app
+          \`\`\`
+
+          ### Verify Checksums
+          \`\`\`bash
+          shasum -a 256 -c SHA256SUMS.txt
+          \`\`\`
+          EOF
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${{ steps.meta.outputs.tag }}"
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" \
+              dist/AgyAcct-*.dmg \
+              dist/AgyAcct-*.zip \
+              dist/agy-acct-*-cli.tar.gz \
+              dist/SHA256SUMS.txt \
+              --clobber
+            gh release edit "${TAG}" \
+              --title "AgyAcct ${TAG}" \
+              --notes-file dist/RELEASE_NOTES.md
+          else
+            gh release create "${TAG}" \
+              dist/AgyAcct-*.dmg \
+              dist/AgyAcct-*.zip \
+              dist/agy-acct-*-cli.tar.gz \
+              dist/SHA256SUMS.txt \
+              --title "AgyAcct ${TAG}" \
+              --notes-file dist/RELEASE_NOTES.md
+          fi

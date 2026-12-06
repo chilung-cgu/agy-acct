@@ -48,7 +48,20 @@ flowchart LR
 
 ## Installation
 
-### Requirements
+### Download Pre-built Binary (GitHub Releases)
+
+Pre-built Universal Binaries (Apple Silicon + Intel, macOS 14+) are published on [GitHub Releases](https://github.com/chilung-cgu/agy-acct/releases/latest).
+
+- **macOS Menu Bar App (recommended)**: Download `AgyAcct-vX.Y.Z-macos-universal.dmg` (or `.zip`), drag `AgyAcct.app` into `/Applications`, and verify checksums with `shasum -a 256 -c SHA256SUMS.txt` if desired.
+- **Bundled CLI**: `AgyAcct.app` already bundles the CLI inside `AgyAcct.app/Contents/Resources/agy-acct`, so GUI users do not need to clone the repository. If you also want `agy-acct` in your shell `PATH`, copy it to `~/.local/bin/agy-acct` or run `./scripts/install-cli.sh`.
+- **First-launch Gatekeeper note**: Because open-source release artifacts are ad-hoc signed without paid Apple Developer notarization, macOS quarantines downloaded apps on first open. Remove the quarantine attribute once before launching (or build locally from source):
+  ```sh
+  xattr -dr com.apple.quarantine /Applications/AgyAcct.app
+  open /Applications/AgyAcct.app
+  ```
+- **Linux / CLI-only**: Download `agy-acct-vX.Y.Z-cli.tar.gz`, extract it, and run `./scripts/install-cli.sh`.
+
+### Requirements (From Source)
 
 - Python **3.9+** (standard library only; works out of the box with macOS `/usr/bin/python3`)
 - Official [`agy`](https://antigravity.google) CLI installed on machines where you sign in (`agy-acct add`)
@@ -184,7 +197,7 @@ To install into `/Applications`:
 cp -R build/AgyAcct.app /Applications/
 ```
 
-> **Note on code signing**: `scripts/build-app.sh` applies a local ad-hoc signature (`codesign --sign -`). Distributed prebuilt DMGs are not included; building from source on your own Mac avoids paid Apple Developer notarization prompts.
+> **Note on code signing**: GitHub Release builds and `scripts/build-app.sh` use an ad-hoc signature (`codesign --sign -`) rather than paid Apple Developer notarization. Downloaded `.dmg`/`.zip` releases work after clearing quarantine once (`xattr -dr com.apple.quarantine /Applications/AgyAcct.app`), or you can build locally from source with `./scripts/build-app.sh` (pass `--universal` for `arm64` + `x86_64`).
 
 ---
 

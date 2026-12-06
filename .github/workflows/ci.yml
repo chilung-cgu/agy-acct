@@ -1,0 +1,47 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  python-tests:
+    name: Python CLI Tests (Ubuntu)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Run CLI unit tests
+        run: python3 -m unittest discover -s tests -v
+
+  macos-build-and-test:
+    name: macOS Tests & Universal Build
+    runs-on: macos-15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Run Python CLI unit tests
+        run: python3 -m unittest discover -s tests -v
+
+      - name: Run Swift Core unit tests
+        working-directory: macos
+        run: swift test
+
+      - name: Build universal AgyAcct.app
+        run: ./scripts/build-app.sh --universal
+
+      - name: Verify app binary architectures and smoke test
+        run: |
+          lipo -info build/AgyAcct.app/Contents/MacOS/AgyAcctApp
+          SMOKE_HOME="$(mktemp -d)"
+          trap 'rm -rf "${SMOKE_HOME}"' EXIT
+          env HOME="${SMOKE_HOME}" XDG_CONFIG_HOME="${SMOKE_HOME}/.config" \
+            build/AgyAcct.app/Contents/MacOS/AgyAcctApp --smoke

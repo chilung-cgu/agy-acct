@@ -48,7 +48,20 @@ flowchart LR
 
 ## 安裝方式
 
-### 環境需求
+### 直接下載預編譯版（GitHub Releases）
+
+我們在 [GitHub Releases](https://github.com/chilung-cgu/agy-acct/releases/latest) 提供 macOS Universal Binary（同時支援 Apple Silicon 與 Intel，需 macOS 14 以上）以及 CLI 壓縮包：
+
+- **macOS 選單列 App（建議桌面使用者下載）**：下載 `AgyAcct-vX.Y.Z-macos-universal.dmg`（或 `.zip`），將 `AgyAcct.app` 拖進 `/Applications`。需要檢查檔案完整性時可比對 `SHA256SUMS.txt`（`shasum -a 256 -c SHA256SUMS.txt`）。
+- **已內建 CLI**：`AgyAcct.app/Contents/Resources/agy-acct` 已內包主程式，單純使用 GUI 不必再另行 clone repo；若要在終端機直接呼叫 `agy-acct`，可再安裝 CLI 到 `~/.local/bin`。
+- **首次開啟 macOS Gatekeeper 說明**：公開免費專案未搭配付費 Apple Developer 公證簽章，從瀏覽器下載後 macOS 會加上隔離屬性而提示無法驗證開發者。首次啟動前執行一次解除隔離即可（或改用下方從原始碼本機編譯）：
+  ```zsh
+  xattr -dr com.apple.quarantine /Applications/AgyAcct.app
+  open /Applications/AgyAcct.app
+  ```
+- **Linux / 純 CLI 使用者**：下載 `agy-acct-vX.Y.Z-cli.tar.gz` 解壓後執行 `./scripts/install-cli.sh`。
+
+### 環境需求（從原始碼編譯或執行 CLI）
 
 - **Python 3.9 以上**（僅使用標準函式庫，完全免裝第三方套件；macOS 內建 `/usr/bin/python3` 即可執行）
 - 需要登入新帳號的主機上已安裝官方 `agy` CLI
@@ -184,7 +197,7 @@ open build/AgyAcct.app
 cp -R build/AgyAcct.app /Applications/
 ```
 
-> **關於簽章說明**：`scripts/build-app.sh` 會使用本機 ad-hoc 簽章（`codesign --sign -`）。因為公開 Repo 不附帶付費 Apple Developer 公證簽章，從原始碼在自己電腦編譯即可直接執行、不會觸發 Gatekeeper 封鎖。
+> **關於簽章說明**：GitHub Release 與 `scripts/build-app.sh` 均採用 ad-hoc 簽章（`codesign --sign -`），未搭配付費 Apple Developer 公證。從 Releases 下載的 `.dmg`/`.zip` 只需在首次開啟前執行一次 `xattr -dr com.apple.quarantine /Applications/AgyAcct.app` 即可正常使用；若不希望解除隔離，也可改用 `./scripts/build-app.sh` 在自己電腦本機編譯（加上 `--universal` 可編譯 `arm64` + `x86_64`）。
 
 ---
 
