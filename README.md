@@ -138,6 +138,7 @@ Single-machine use requires **zero configuration**. To manage multiple Macs and 
 | Command | Purpose | Example |
 | :--- | :--- | :--- |
 | `list` (`ls`) | Show saved aliases, emails, timestamps, hashes | `agy-acct list` |
+| `quota` | Query remaining quota & cooldown for saved accounts (no switching) | `agy-acct quota --refresh` |
 | `status` | Inspect current host Keychain / CLI / App2 state | `agy-acct status` |
 | `all-status` | Inspect all configured hosts + overview table | `agy-acct all-status` |
 | `use` | Switch current host only | `agy-acct use work` |
@@ -167,6 +168,29 @@ agy-acct set local=work --default personal
 
 ---
 
+## Quota Monitor (Without Switching Accounts)
+
+Check remaining weekly and 5-hour quotas plus reset countdowns across all saved accounts without switching your active session:
+
+```sh
+agy-acct quota            # uses 10-minute cache (~/.cache/agy-acct/quota.json)
+agy-acct quota --refresh  # bypass cache and query all saved accounts
+agy-acct quota --json     # structured JSON output
+```
+
+In the macOS menu bar app, open the **Accounts** tab to view color-coded progress bars, live reset countdowns, and sort accounts by **Name**, **Most Gemini left**, or **Most Claude left**. Compact quota percentages also appear in the **Hosts** tab `Switch` menu.
+
+### How It Works & Terms of Service Compliance
+
+- **Official runtime only**: Unlike third-party monitors that call internal Google APIs directly with extracted tokens, `agy-acct quota` executes the unmodified official `agy usage --json` command per account so OAuth credentials are only ever processed by the official `agy` binary.
+- **Isolated per-account execution**: Saved non-active accounts run inside a temporary `0700` `HOME` directory (cleaned up immediately afterward) with `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1`, without modifying your Keychain or active session. If `agy` rotates a `refresh_token` during refresh, `agy-acct` writes the updated token back to `~/.gemini/antigravity-cli/accounts/` (`0600`).
+- **Known limits**:
+  - Requires official `agy` **1.5.22+** (supports `agy usage --json`).
+  - Uses the undocumented `AGY_CLI_FORCE_FILE_TOKEN_STORAGE` flag inside `agy`; future `agy` updates may change or remove this behavior, in which case `quota` degrades gracefully to an error message without affecting account switching.
+  - Runs **locally only** (not over SSH) and caches successful readings for 10 minutes (`--max-age 600`).
+
+---
+
 ## Security & Known Limitations
 
 - **Never commit credentials**: Stored OAuth refresh tokens live in `~/.gemini/antigravity-cli/accounts/` (`0700` dir, `0600` files) and config lives in `~/.config/agy-acct/config.json` (`0600`). Keep both out of Git repositories.
@@ -181,6 +205,7 @@ agy-acct set local=work --default personal
 `macos/` provides a native macOS menu bar GUI built with **SwiftPM + AppKit `NSStatusItem` + floating translucent `NSPanel` + SwiftUI** (no Dock icon, no Electron).
 
 - **Refreshes on panel open or manual click**: No background SSH polling; if a host fails refresh, the last known reading is preserved with a `CACHED` badge.
+- **Version & update check**: Shows the current app version in the header and **Settings → About**, and checks GitHub Releases at most once every 24 hours (or on click) to show an **Update** button when a newer release is available.
 - **Official OAuth onboarding**: Adding an account opens Terminal with `agy-acct add <alias>` (never calls `/logout`).
 - **Compiles without Xcode**: Uses Apple Swift Command Line Tools (`xcode-select --install`).
 

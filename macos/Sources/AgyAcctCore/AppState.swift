@@ -17,6 +17,17 @@ public final class AppState {
     public var bannerMessage: String? = nil
     public var bannerIsError: Bool = false
 
+    public let appVersion: String
+    public var quotaByAlias: [String: AccountQuota] = [:]
+    public var quotaLoading: Bool = false
+    public var quotaUpdated: Date? = nil
+    public var latestRelease: ReleaseInfo? = nil
+
+    public var updateAvailable: Bool {
+        guard let latestRelease else { return false }
+        return UpdateChecker.isNewer(latestRelease.tag, than: appVersion)
+    }
+
     public let cliPath: String?
     public let isInsideAgentSession: Bool
 
@@ -26,6 +37,9 @@ public final class AppState {
         self.cliPath = cliPath
         self.runner = cliPath.map { CLIRunner(cliPath: $0, environmentOverrides: environmentOverrides) }
         self.isInsideAgentSession = ProcessInfo.processInfo.environment["ANTIGRAVITY_AGENT"] == "1"
+        let rawVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String
+        let trimmed = rawVersion?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        self.appVersion = trimmed.isEmpty ? "dev" : trimmed
     }
 
     public func clearBanner() {
@@ -240,6 +254,53 @@ public final class AppState {
         } catch {
             bannerMessage = error.localizedDescription
             bannerIsError = true
+        }
+    }
+
+    public func refreshQuota(force: Bool = false) async {
+        guard let runner, !quotaLoading else { return }
+        quotaLoading = true
+        defer { quotaLoading = false }
+
+        do {
+            let report = try await runner.quota(refresh: force)
+            var next: [String: AccountQuota] = [:]
+            for acct in report.accounts {
+                next[acct.alias] = acct
+            }
+            quotaByAlias = next
+            quotaUpdated = Date()
+        } catch {
+            bannerMessage = error.localizedDescription
+            bannerIsError = true
+        }
+    }
+
+    public func checkForUpdates(manual: Bool) async {
+        let lastCheckKey = "lastUpdateCheck"
+        if !manual, let last = UserDefaults.standard.object(forKey: lastCheckKey) as? Date {
+            if Date().timeIntervalSince(last) < 24 * 60 * 60 {
+                return
+            }
+        }
+        do {
+            let info = try await UpdateChecker.fetchLatest()
+            latestRelease = info
+            UserDefaults.standard.set(Date(), forKey: lastCheckKey)
+            if manual {
+                if UpdateChecker.isNewer(info.tag, than: appVersion) {
+                    bannerMessage = "Update available: \(info.tag)"
+                    bannerIsError = false
+                } else {
+                    bannerMessage = "You're on the latest version (v\(appVersion))"
+                    bannerIsError = false
+                }
+            }
+        } catch {
+            if manual {
+                bannerMessage = error.localizedDescription
+                bannerIsError = true
+            }
         }
     }
 }

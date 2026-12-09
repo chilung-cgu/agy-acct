@@ -276,3 +276,218 @@ public func mergeHostStatuses(previous: [HostStatus], incoming: [HostStatus]) ->
         )
     }
 }
+
+// MARK: - Quota Models
+
+public struct QuotaBucket: Sendable, Codable, Equatable, Identifiable {
+    public let id: String
+    public let name: String
+    public let window: String
+    public let remainingFraction: Double?
+    public let resetTime: String?
+    public let disabled: Bool
+    public let description: String?
+
+    public init(
+        id: String,
+        name: String,
+        window: String,
+        remainingFraction: Double? = nil,
+        resetTime: String? = nil,
+        disabled: Bool = false,
+        description: String? = nil
+    ) {
+        self.id = id
+        self.name = name
+        self.window = window
+        self.remainingFraction = remainingFraction
+        self.resetTime = resetTime
+        self.disabled = disabled
+        self.description = description
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case id
+        case name
+        case window
+        case remainingFraction = "remaining_fraction"
+        case resetTime = "reset_time"
+        case disabled
+        case description
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(String.self, forKey: .id) ?? ""
+        name = try c.decodeIfPresent(String.self, forKey: .name) ?? ""
+        window = try c.decodeIfPresent(String.self, forKey: .window) ?? ""
+        remainingFraction = try c.decodeIfPresent(Double.self, forKey: .remainingFraction)
+        resetTime = try c.decodeIfPresent(String.self, forKey: .resetTime)
+        disabled = try c.decodeIfPresent(Bool.self, forKey: .disabled) ?? false
+        description = try c.decodeIfPresent(String.self, forKey: .description)
+    }
+
+    public var resetDate: Date? {
+        guard let resetTime, !resetTime.isEmpty else { return nil }
+        let withFrac = ISO8601DateFormatter()
+        withFrac.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        if let d = withFrac.date(from: resetTime) {
+            return d
+        }
+        let plain = ISO8601DateFormatter()
+        plain.formatOptions = [.withInternetDateTime]
+        return plain.date(from: resetTime)
+    }
+}
+
+public struct QuotaGroup: Sendable, Codable, Equatable, Identifiable {
+    public var id: String { name }
+    public let name: String
+    public let buckets: [QuotaBucket]
+
+    public init(name: String, buckets: [QuotaBucket] = []) {
+        self.name = name
+        self.buckets = buckets
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case name
+        case buckets
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        name = try c.decodeIfPresent(String.self, forKey: .name) ?? ""
+        buckets = try c.decodeIfPresent([QuotaBucket].self, forKey: .buckets) ?? []
+    }
+
+    public var shortName: String {
+        let low = name.lowercased()
+        if low.contains("gemini") {
+            return "Gemini"
+        }
+        if low.contains("claude") {
+            return "Claude/GPT"
+        }
+        return name.split(separator: " ").first.map(String.init) ?? name
+    }
+
+    public var effectiveFraction: Double? {
+        let fractions = buckets.filter { !$0.disabled }.compactMap(\.remainingFraction)
+        return fractions.min()
+    }
+}
+
+public struct AccountQuota: Sendable, Codable, Equatable, Identifiable {
+    public var id: String { alias }
+    public let alias: String
+    public let email: String
+    public let ok: Bool
+    public let source: String
+    public let fetchedAt: String?
+    public let fromCache: Bool
+    public let stale: Bool
+    public let error: String?
+    public let needsLogin: Bool
+    public let tokenRotated: Bool
+    public let groups: [QuotaGroup]
+
+    public init(
+        alias: String,
+        email: String = "",
+        ok: Bool = false,
+        source: String = "saved",
+        fetchedAt: String? = nil,
+        fromCache: Bool = false,
+        stale: Bool = false,
+        error: String? = nil,
+        needsLogin: Bool = false,
+        tokenRotated: Bool = false,
+        groups: [QuotaGroup] = []
+    ) {
+        self.alias = alias
+        self.email = email
+        self.ok = ok
+        self.source = source
+        self.fetchedAt = fetchedAt
+        self.fromCache = fromCache
+        self.stale = stale
+        self.error = error
+        self.needsLogin = needsLogin
+        self.tokenRotated = tokenRotated
+        self.groups = groups
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case alias
+        case email
+        case ok
+        case source
+        case fetchedAt = "fetched_at"
+        case fromCache = "from_cache"
+        case stale
+        case error
+        case needsLogin = "needs_login"
+        case tokenRotated = "token_rotated"
+        case groups
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        alias = try c.decode(String.self, forKey: .alias)
+        email = try c.decodeIfPresent(String.self, forKey: .email) ?? ""
+        ok = try c.decodeIfPresent(Bool.self, forKey: .ok) ?? false
+        source = try c.decodeIfPresent(String.self, forKey: .source) ?? "saved"
+        fetchedAt = try c.decodeIfPresent(String.self, forKey: .fetchedAt)
+        fromCache = try c.decodeIfPresent(Bool.self, forKey: .fromCache) ?? false
+        stale = try c.decodeIfPresent(Bool.self, forKey: .stale) ?? false
+        error = try c.decodeIfPresent(String.self, forKey: .error)
+        needsLogin = try c.decodeIfPresent(Bool.self, forKey: .needsLogin) ?? false
+        tokenRotated = try c.decodeIfPresent(Bool.self, forKey: .tokenRotated) ?? false
+        groups = try c.decodeIfPresent([QuotaGroup].self, forKey: .groups) ?? []
+    }
+}
+
+public struct QuotaReport: Sendable, Codable, Equatable {
+    public let version: String
+    public let generatedAt: String
+    public let accounts: [AccountQuota]
+
+    public init(version: String = "", generatedAt: String = "", accounts: [AccountQuota] = []) {
+        self.version = version
+        self.generatedAt = generatedAt
+        self.accounts = accounts
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case version
+        case generatedAt = "generated_at"
+        case accounts
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        version = try c.decodeIfPresent(String.self, forKey: .version) ?? ""
+        generatedAt = try c.decodeIfPresent(String.self, forKey: .generatedAt) ?? ""
+        accounts = try c.decodeIfPresent([AccountQuota].self, forKey: .accounts) ?? []
+    }
+}
+
+public func formatCountdown(to target: Date, now: Date = Date()) -> String {
+    let seconds = Int(target.timeIntervalSince(now))
+    if seconds <= 0 {
+        return "now"
+    }
+    let totalMinutes = seconds / 60
+    let days = totalMinutes / (24 * 60)
+    let remAfterDays = totalMinutes % (24 * 60)
+    let hours = remAfterDays / 60
+    let minutes = remAfterDays % 60
+    if days > 0 {
+        return "\(days)d \(hours)h"
+    }
+    if hours > 0 {
+        return "\(hours)h \(minutes)m"
+    }
+    return "\(minutes)m"
+}

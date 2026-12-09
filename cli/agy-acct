@@ -12,12 +12,15 @@ Features:
 - Zero-config single-host default, or multi-host management via
   ~/.config/agy-acct/config.json (`agy-acct init` / `agy-acct hosts`)
 - JSON output on query/switch subcommands for native GUI integration
+- Per-account quota monitoring (`agy-acct quota`) via official `agy usage`
+  without switching active credentials
 """
 
 from __future__ import annotations
 
 import argparse
 import base64
+import concurrent.futures
 import datetime as dt
 import fcntl
 import hashlib
@@ -33,10 +36,13 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 from typing import Any
 from xml.sax.saxutils import escape as xml_escape
+
+__version__ = "0.2.0"
 
 ACCOUNTS_DIR = Path.home() / ".gemini" / "antigravity-cli" / "accounts"
 META_FILE = ACCOUNTS_DIR / ".meta.json"
@@ -2059,6 +2065,426 @@ def cmd_init(args: argparse.Namespace) -> int:
     return 0
 
 
+_QUOTA_META_LOCK = threading.Lock()
+
+
+def quota_cache_path() -> Path:
+    cache_root = os.environ.get("XDG_CACHE_HOME")
+    base = Path(cache_root) if cache_root else (Path.home() / ".cache")
+    return base / "agy-acct" / "quota.json"
+
+
+def _normalize_usage(payload: dict[str, Any]) -> list[dict[str, Any]] | None:
+    cmd = payload.get("command")
+    if not isinstance(cmd, dict):
+        return None
+    data = cmd.get("data")
+    if not isinstance(data, dict):
+        return None
+    raw_groups = data.get("groups")
+    if not isinstance(raw_groups, list):
+        return None
+
+    groups: list[dict[str, Any]] = []
+    for g in raw_groups:
+        if not isinstance(g, dict):
+            continue
+        raw_buckets = g.get("buckets")
+        if not isinstance(raw_buckets, list):
+            raw_buckets = []
+        buckets: list[dict[str, Any]] = []
+        for b in raw_buckets:
+            if not isinstance(b, dict):
+                continue
+            disabled = bool(b.get("disabled", False))
+            rf_raw = b.get("remaining_fraction")
+            if not disabled and rf_raw is None:
+                rf: float | None = 0.0
+            elif rf_raw is not None:
+                try:
+                    rf = float(rf_raw)
+                except (TypeError, ValueError):
+                    rf = None
+            else:
+                rf = None
+            buckets.append({
+                "id": str(b.get("id", "")),
+                "name": str(b.get("name", "")),
+                "window": str(b.get("window", "")),
+                "remaining_fraction": rf,
+                "reset_time": b.get("reset_time") if isinstance(b.get("reset_time"), str) else None,
+                "disabled": disabled,
+                "description": str(b.get("description", "")),
+            })
+        groups.append({
+            "name": str(g.get("name", "")),
+            "buckets": buckets,
+        })
+    return groups
+
+
+def _first_non_empty_line(text: str, max_len: int = 300) -> str:
+    for line in text.splitlines():
+        cleaned = line.strip()
+        if cleaned:
+            return cleaned[:max_len]
+    return ""
+
+
+def _parse_usage_output(stdout: str, stderr: str = "") -> tuple[list[dict[str, Any]] | None, str | None, bool]:
+    text = (stdout or "").strip()
+    if text:
+        try:
+            parsed = json.loads(text)
+            if isinstance(parsed, dict) and parsed.get("status") == "SUCCESS":
+                groups = _normalize_usage(parsed)
+                if groups is not None:
+                    return groups, None, False
+                err = _first_non_empty_line(str(parsed.get("error") or parsed.get("response") or text))
+                return None, err or "Missing quota groups in agy usage output", "sign in" in err.lower()
+            if isinstance(parsed, dict):
+                raw_err = str(parsed.get("error") or parsed.get("message") or parsed.get("response") or text)
+                err = _first_non_empty_line(raw_err) or "agy usage returned non-success status"
+                lower = err.lower()
+                if "unknown command" in lower or ("usage" in lower and ("not found" in lower or "unknown" in lower)):
+                    err = "`agy usage` requires agy 1.5.22+"
+                return None, err, "sign in" in lower
+        except Exception:
+            pass
+
+    combined = text or (stderr or "").strip()
+    err_line = _first_non_empty_line(combined) or "Failed to parse `agy usage --json` output"
+    lower = err_line.lower()
+    if "unknown command" in lower or ("usage" in lower and ("not found" in lower or "unknown" in lower)):
+        err_line = "`agy usage` requires agy 1.5.22+"
+    return None, err_line, "sign in" in lower
+
+
+def _execute_agy_usage(cwd: str, env: dict[str, str], timeout: int) -> tuple[list[dict[str, Any]] | None, str | None, bool]:
+    try:
+        binary = agy_bin()
+    except FileNotFoundError as exc:
+        return None, str(exc), False
+
+    proc = subprocess.Popen(
+        [binary, "usage", "--json"],
+        cwd=cwd,
+        env=env,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    )
+    try:
+        stdout, stderr = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        proc.wait()
+        return None, f"timed out after {timeout}s", False
+    return _parse_usage_output(stdout, stderr)
+
+
+def _run_agy_usage_isolated(alias: str, obj: dict[str, Any], timeout: int) -> dict[str, Any]:
+    tmp = tempfile.mkdtemp(prefix="agy-acct-quota-")
+    os.chmod(tmp, 0o700)
+    try:
+        tmp_path = Path(tmp)
+        tmp_tmp = tmp_path / "tmp"
+        tmp_tmp.mkdir(parents=True, exist_ok=True)
+
+        token_file = tmp_path / ".gemini" / "antigravity-cli" / "antigravity-oauth-token"
+        seed_payload = {
+            "auth_method": obj.get("auth_method", "consumer"),
+            "id_token_email": obj.get("id_token_email"),
+            "token": obj.get("token") if isinstance(obj.get("token"), dict) else {},
+        }
+        write_secret_json(token_file, seed_payload)
+
+        env = {
+            "PATH": "/usr/bin:/bin:/usr/sbin:/sbin",
+            "HOME": tmp,
+            "TMPDIR": str(tmp_tmp),
+            "LANG": "en_US.UTF-8",
+            "AGY_CLI_FORCE_FILE_TOKEN_STORAGE": "1",
+            "AGY_CLI_DISABLE_AUTO_UPDATE": "1",
+        }
+        groups, err, needs_login = _execute_agy_usage(cwd=tmp, env=env, timeout=timeout)
+
+        token_rotated = False
+        new_rhash = token_hash(obj)
+        if groups is not None and token_file.exists():
+            try:
+                updated_cred = json.loads(token_file.read_text(encoding="utf-8"))
+                if isinstance(updated_cred, dict):
+                    new_tok = updated_cred.get("token")
+                    if isinstance(new_tok, dict) and new_tok.get("refresh_token"):
+                        cand_hash = token_hash(updated_cred)
+                        if cand_hash != new_rhash:
+                            merged_obj = dict(obj)
+                            merged_tok = dict(obj.get("token") or {})
+                            merged_tok.update(new_tok)
+                            merged_obj["token"] = merged_tok
+                            if not merged_obj.get("id_token_email") and updated_cred.get("id_token_email"):
+                                merged_obj["id_token_email"] = updated_cred.get("id_token_email")
+                            if not merged_obj.get("auth_method") and updated_cred.get("auth_method"):
+                                merged_obj["auth_method"] = updated_cred.get("auth_method")
+                            write_secret_json(ACCOUNTS_DIR / f"{alias}.json", merged_obj)
+                            with _QUOTA_META_LOCK:
+                                meta = load_meta()
+                                entry = meta.get(alias, {})
+                                entry["email"] = str(merged_obj.get("id_token_email", entry.get("email", "")))
+                                entry["updated_at"] = dt.datetime.now(dt.timezone.utc).isoformat()
+                                meta[alias] = entry
+                                save_meta(meta)
+                            new_rhash = cand_hash
+                            token_rotated = True
+            except Exception:
+                pass
+
+        return {
+            "ok": groups is not None,
+            "source": "saved",
+            "error": err,
+            "needs_login": needs_login,
+            "token_rotated": token_rotated,
+            "rt_hash": new_rhash,
+            "groups": groups or [],
+        }
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def _run_agy_usage_live(obj: dict[str, Any], timeout: int) -> dict[str, Any]:
+    env = os.environ.copy()
+    env["AGY_CLI_DISABLE_AUTO_UPDATE"] = "1"
+    groups, err, needs_login = _execute_agy_usage(cwd=str(Path.home()), env=env, timeout=timeout)
+    return {
+        "ok": groups is not None,
+        "source": "live",
+        "error": err,
+        "needs_login": needs_login,
+        "token_rotated": False,
+        "rt_hash": token_hash(obj),
+        "groups": groups or [],
+    }
+
+
+def _load_quota_cache() -> dict[str, Any]:
+    path = quota_cache_path()
+    if not path.exists():
+        return {"accounts": {}}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(data, dict) and isinstance(data.get("accounts"), dict):
+            return data
+    except Exception:
+        pass
+    return {"accounts": {}}
+
+
+def _save_quota_cache(cache_data: dict[str, Any]) -> None:
+    path = quota_cache_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    os.chmod(path.parent, 0o700)
+    write_secret_json(path, cache_data)
+
+
+def _format_quota_countdown(reset_time: str | None, now: dt.datetime | None = None) -> str:
+    parsed = _parse_iso_dt(reset_time)
+    if parsed is None:
+        return ""
+    ref = now or dt.datetime.now(dt.timezone.utc)
+    secs = int((parsed - ref).total_seconds())
+    if secs <= 0:
+        return "now"
+    mins = secs // 60
+    days, rem_mins = divmod(mins, 24 * 60)
+    hours, rem_m = divmod(rem_mins, 60)
+    if days > 0:
+        return f"{days}d{hours}h"
+    if hours > 0:
+        return f"{hours}h{rem_m}m"
+    return f"{rem_m}m"
+
+
+def _short_quota_group_name(name: str) -> str:
+    low = name.lower()
+    if "gemini" in low:
+        return "Gemini"
+    if "claude" in low:
+        return "Claude/GPT"
+    parts = name.split()
+    return parts[0] if parts else name
+
+
+def _format_quota_group_summary(group: dict[str, Any], now: dt.datetime) -> str:
+    label = _short_quota_group_name(str(group.get("name", "")))
+    buckets = group.get("buckets") or []
+    parts: list[str] = []
+    for b in buckets:
+        win = str(b.get("window", ""))
+        wtag = "W" if win == "weekly" else ("5h" if win == "5h" else win)
+        if b.get("disabled"):
+            parts.append(f"{wtag} —")
+            continue
+        rf = b.get("remaining_fraction")
+        pct = f"{int(round(float(rf) * 100))}%" if rf is not None else "-"
+        cd = _format_quota_countdown(b.get("reset_time"), now=now)
+        parts.append(f"{wtag} {pct}" + (f" ↻{cd}" if cd else ""))
+    return f"{label} " + " | ".join(parts) if parts else label
+
+
+def cmd_quota(args: argparse.Namespace) -> int:
+    all_rows = list_saved_accounts()
+    requested = getattr(args, "aliases", None) or []
+    if requested:
+        selected: list[tuple[str, dict[str, Any], dict[str, Any]]] = []
+        seen_aliases: set[str] = set()
+        for q in requested:
+            row = resolve_account(q)
+            if row[0] not in seen_aliases:
+                seen_aliases.add(row[0])
+                selected.append(row)
+        targets = selected
+    else:
+        targets = all_rows
+
+    cache_data = _load_quota_cache()
+    cached_accounts: dict[str, Any] = cache_data.get("accounts", {})
+
+    active_email = ""
+    try:
+        active = read_active_credential()
+        if active and active.get("id_token_email"):
+            active_email = str(active["id_token_email"]).strip().lower()
+    except Exception:
+        active_email = ""
+
+    now = dt.datetime.now(dt.timezone.utc)
+    max_age = int(getattr(args, "max_age", 600))
+    force_refresh = bool(getattr(args, "refresh", False))
+    timeout = int(getattr(args, "timeout", 30))
+    jobs = max(1, int(getattr(args, "jobs", 4)))
+
+    results_by_alias: dict[str, dict[str, Any]] = {}
+    to_fetch: list[tuple[str, dict[str, Any], bool]] = []
+
+    for alias, obj, _meta in targets:
+        email = str(obj.get("id_token_email", ""))
+        rhash = token_hash(obj)
+        prev = cached_accounts.get(alias) if isinstance(cached_accounts.get(alias), dict) else None
+        can_reuse = False
+        if not force_refresh and prev and prev.get("ok") and prev.get("rt_hash") == rhash:
+            fetched_dt = _parse_iso_dt(prev.get("fetched_at"))
+            if fetched_dt is not None and (now - fetched_dt).total_seconds() < max_age:
+                can_reuse = True
+        if can_reuse and prev is not None:
+            reused = dict(prev)
+            reused["from_cache"] = True
+            reused["stale"] = False
+            reused["token_rotated"] = False
+            results_by_alias[alias] = reused
+        else:
+            is_live = bool(active_email) and email.strip().lower() == active_email
+            to_fetch.append((alias, obj, is_live))
+
+    def _fetch_one(item: tuple[str, dict[str, Any], bool]) -> tuple[str, dict[str, Any]]:
+        alias, obj, is_live = item
+        email = str(obj.get("id_token_email", ""))
+        fetched_at = dt.datetime.now(dt.timezone.utc).isoformat()
+        if is_live:
+            raw = _run_agy_usage_live(obj, timeout=timeout)
+        else:
+            raw = _run_agy_usage_isolated(alias, obj, timeout=timeout)
+
+        prev = cached_accounts.get(alias) if isinstance(cached_accounts.get(alias), dict) else None
+        if not raw["ok"] and prev and prev.get("ok") and prev.get("groups"):
+            entry = {
+                "alias": alias,
+                "email": email,
+                "ok": False,
+                "source": raw["source"],
+                "fetched_at": fetched_at,
+                "from_cache": False,
+                "stale": True,
+                "error": raw["error"],
+                "needs_login": raw["needs_login"],
+                "token_rotated": False,
+                "rt_hash": token_hash(obj),
+                "groups": prev["groups"],
+            }
+        else:
+            entry = {
+                "alias": alias,
+                "email": email,
+                "ok": bool(raw["ok"]),
+                "source": raw["source"],
+                "fetched_at": fetched_at,
+                "from_cache": False,
+                "stale": False,
+                "error": raw["error"],
+                "needs_login": bool(raw["needs_login"]),
+                "token_rotated": bool(raw["token_rotated"]),
+                "rt_hash": raw["rt_hash"],
+                "groups": raw["groups"],
+            }
+        return alias, entry
+
+    if to_fetch:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(jobs, len(to_fetch))) as pool:
+            for alias, entry in pool.map(_fetch_one, to_fetch):
+                results_by_alias[alias] = entry
+                if entry["ok"] or not (isinstance(cached_accounts.get(alias), dict) and cached_accounts[alias].get("ok")):
+                    cached_accounts[alias] = entry
+                else:
+                    # Keep prior ok groups in cache while preserving last error metadata separately
+                    kept = dict(cached_accounts[alias])
+                    kept["stale"] = True
+                    kept["error"] = entry["error"]
+                    kept["needs_login"] = entry["needs_login"]
+                    cached_accounts[alias] = kept
+
+        cache_data["accounts"] = cached_accounts
+        _save_quota_cache(cache_data)
+
+    ordered_accounts = [results_by_alias[alias] for alias, _obj, _m in targets]
+    report = {
+        "version": __version__,
+        "generated_at": dt.datetime.now(dt.timezone.utc).isoformat(),
+        "accounts": ordered_accounts,
+    }
+
+    if getattr(args, "json", False):
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+    else:
+        if not ordered_accounts:
+            print(f"No saved accounts ({ACCOUNTS_DIR}). Run `agy-acct add <alias>` to sign in and save one.")
+        else:
+            for item in ordered_accounts:
+                alias = item["alias"]
+                if item["ok"]:
+                    summary = "  ;  ".join(_format_quota_group_summary(g, now) for g in item.get("groups", []))
+                    tags: list[str] = []
+                    if item.get("from_cache"):
+                        tags.append("cached")
+                    if item.get("token_rotated"):
+                        tags.append("token-updated")
+                    suffix = f" [{' '.join(tags)}]" if tags else ""
+                    print(f"{alias:20s} {summary}{suffix}")
+                else:
+                    err = item.get("error") or "unknown error"
+                    prefix = "RE-LOGIN" if item.get("needs_login") else "ERROR"
+                    stale_tag = " [stale]" if item.get("stale") else ""
+                    print(f"{alias:20s} {prefix}: {err}{stale_tag}")
+
+    all_ok = all(bool(item.get("ok")) and not bool(item.get("stale")) for item in ordered_accounts)
+    return 0 if all_ok else 1
+
+
 QUICK_GUIDE = """Quick guide (run `agy-acct` with no arguments to show this help):
   1. Add your first account safely via official browser OAuth (no `/logout`):
        agy-acct add work
@@ -2094,6 +2520,7 @@ def build_parser() -> argparse.ArgumentParser:
         epilog=QUICK_GUIDE,
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
+    p.add_argument("--version", action="version", version=f"agy-acct {__version__}")
     sub = p.add_subparsers(dest="cmd", required=False)
 
     sp_list = sub.add_parser("list", aliases=["ls"], help="List saved accounts and active status")
@@ -2175,6 +2602,15 @@ def build_parser() -> argparse.ArgumentParser:
     sp_init.add_argument("--hosts", help="Comma-separated host list")
     sp_init.add_argument("--launchd-label", help=f"Custom macOS LaunchAgent label (default: {DEFAULT_LAUNCHD_LABEL})")
     sp_init.set_defaults(func=cmd_init)
+
+    sp_quota = sub.add_parser("quota", help="Show remaining quota for saved accounts via official `agy usage` (no switching)")
+    sp_quota.add_argument("aliases", nargs="*", help="Optional account aliases/emails (default: all saved accounts)")
+    sp_quota.add_argument("--json", action="store_true", help="Output JSON")
+    sp_quota.add_argument("--refresh", action="store_true", help="Bypass quota cache and query all accounts fresh")
+    sp_quota.add_argument("--max-age", type=int, default=600, help="Cache TTL in seconds (default: 600)")
+    sp_quota.add_argument("--jobs", type=int, default=4, help="Max concurrent quota queries (default: 4)")
+    sp_quota.add_argument("--timeout", type=int, default=30, help="Per-account query timeout in seconds (default: 30)")
+    sp_quota.set_defaults(func=cmd_quota)
 
     sub.add_parser("help", aliases=["guide"], help="Show command summary and examples")
     return p

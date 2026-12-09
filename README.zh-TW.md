@@ -138,6 +138,7 @@ cd agy-acct
 | 指令 | 用途 | 範例 |
 | :--- | :--- | :--- |
 | `list` (`ls`) | 列出所有已儲存帳號、更新時間與啟用標記 | `agy-acct list` |
+| `quota` | 不切換帳號直接查詢所有已存帳號剩餘額度與冷卻時間 | `agy-acct quota --refresh` |
 | `status` | 檢查目前主機 Keychain / CLI / App2 憑證狀態 | `agy-acct status` |
 | `all-status` | 一次檢查所有已設定主機並顯示總覽表 | `agy-acct all-status` |
 | `use` | 只切換當前這台主機 | `agy-acct use work` |
@@ -167,6 +168,29 @@ agy-acct set local=work --default personal
 
 ---
 
+## 額度監控（免切換帳號查詢餘額與 CD 時間）
+
+不必切換目前使用中的帳號，即可一次查詢所有已儲存帳號的每週與 5 小時剩餘額度及重置倒數時間：
+
+```zsh
+agy-acct quota            # 預設使用 10 分鐘快取（~/.cache/agy-acct/quota.json）
+agy-acct quota --refresh  # 忽略快取，重新向官方查詢全部帳號
+agy-acct quota --json     # 輸出結構化 JSON
+```
+
+在 macOS 選單列 App 的 **Accounts** 分頁中，可直接看到各組模型（Gemini 與 Claude/GPT）的色彩進度條與即時倒數時間，並支援依 **Name**、**Most Gemini left** 或 **Most Claude left** 排序；**Hosts** 分頁的 `Switch` 選單也會一併顯示精簡額度。
+
+### 運作方式與合規性說明
+
+- **僅透過官方 `agy` 執行期查詢**：不同於部分第三方工具直接拿 OAuth token 呼叫內部 API，`agy-acct quota` 是逐一透過未修改的官方 `agy usage --json` 指令查詢，憑證僅由官方執行檔本身使用。
+- **獨立暫存隔離執行**：非作用中帳號會在權限 `0700` 的獨立暫存 `HOME` 內搭配 `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1` 執行（完成後立即刪除暫存目錄），不會動到正式 Keychain 或正在登入的 session；若查詢過程中官方自動輪換 `refresh_token`，會安全回寫至 `~/.gemini/antigravity-cli/accounts/`（`0600`）。
+- **已知限制**：
+  - 需本機安裝官方 `agy` **1.5.22 以上**（支援 `agy usage --json`）。
+  - 隔離機制仰賴 `agy` 內部的未公開環境變數 `AGY_CLI_FORCE_FILE_TOKEN_STORAGE`，未來官方改版可能失效（屆時僅額度查詢會降級顯示錯誤，不影響帳號切換核心功能）。
+  - 僅在本機執行（不經 SSH），且成功結果預設快取 10 分鐘（`--max-age 600`）。
+
+---
+
 ## 安全守則與已知限制
 
 - **嚴禁將憑證與個人設定推進 Git**：OAuth `refresh_token` 存放在 `~/.gemini/antigravity-cli/accounts/`（目錄 `0700`、檔案 `0600`），主機清單在 `~/.config/agy-acct/config.json`（`0600`），請勿納入版本控制。
@@ -181,6 +205,7 @@ agy-acct set local=work --default personal
 `macos/` 目錄提供原生 macOS 選單列介面，採用 **SwiftPM ＋ AppKit `NSStatusItem` ＋ 浮動半透明 `NSPanel` ＋ SwiftUI** 打造（無 Dock 圖示、不依賴 Electron）。
 
 - **展開或手動才重整**：不做背景 SSH 輪詢；若某台主機暫時連線失敗，畫面會保留上次已知帳號並顯示 `CACHED` 標記。
+- **版本顯示與更新檢查**：標題列與 **Settings → About** 會顯示目前 App 版本，並最多每 24 小時（或手動點擊檢查）向 GitHub Releases 檢查是否有新版可下載。
 - **官方 OAuth 安全新增**：點擊登入會在 Terminal 啟動 `agy-acct add <別名>`，不呼叫 `/logout`。
 - **免裝 Xcode 即可編譯**：只需 Apple Swift Command Line Tools（`xcode-select --install`）即可本機建置。
 

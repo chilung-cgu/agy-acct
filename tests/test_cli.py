@@ -6,6 +6,7 @@ import importlib.util
 import io
 import json
 import os
+import plistlib
 import stat
 import subprocess
 import sys
@@ -21,6 +22,7 @@ CLI_PATH = REPO_ROOT / "cli" / "agy-acct"
 def _load_cli_in_temp_home(tmp_home: str):
     os.environ["HOME"] = tmp_home
     os.environ["XDG_CONFIG_HOME"] = str(Path(tmp_home) / ".config")
+    os.environ["XDG_CACHE_HOME"] = str(Path(tmp_home) / ".cache")
     os.environ.pop("AGY_ACCT_CONFIG", None)
     os.environ.pop("SSH_CONNECTION", None)
     os.environ.pop("SSH_TTY", None)
@@ -48,6 +50,7 @@ class TestAgyAcctCli(unittest.TestCase):
             self.mod.APP2_TOKEN_FILE,
             self.mod.config_file_path(),
             self.mod.launchd_kc_plist_path(),
+            self.mod.quota_cache_path(),
         ):
             self.assertTrue(
                 str(p).startswith(self._tmp.name),
@@ -345,6 +348,223 @@ class TestAgyAcctCli(unittest.TestCase):
             json.loads(self.mod.APP2_TOKEN_FILE.read_text(encoding="utf-8"))["token"]["refresh_token"],
             "rt-fresh-reauth",
         )
+
+    def _install_fake_agy(self, log_path: Path) -> Path:
+        bin_dir = self.tmp_path / ".local" / "bin"
+        bin_dir.mkdir(parents=True, exist_ok=True)
+        fake_agy = bin_dir / "agy"
+        script = f"""#!{sys.executable}
+import json, os, sys
+from pathlib import Path
+
+home = Path(os.environ.get("HOME", ""))
+tok_path = home / ".gemini" / "antigravity-cli" / "antigravity-oauth-token"
+email = ""
+if tok_path.exists():
+    try:
+        email = str(json.loads(tok_path.read_text(encoding="utf-8")).get("id_token_email", ""))
+    except Exception:
+        email = ""
+
+with open({str(log_path)!r}, "a", encoding="utf-8") as fh:
+    fh.write(json.dumps({{
+        "home": str(home),
+        "force": os.environ.get("AGY_CLI_FORCE_FILE_TOKEN_STORAGE"),
+        "email": email,
+        "argv": sys.argv[1:],
+    }}) + "\\n")
+
+if email == "expired@example.com":
+    print("Error: Please sign in to view account usage. Launch the CLI without arguments to sign in.")
+    sys.exit(0)
+
+if email == "rotate@example.com" and tok_path.exists():
+    obj = json.loads(tok_path.read_text(encoding="utf-8"))
+    obj["token"]["refresh_token"] = "rt-rotated"
+    tok_path.write_text(json.dumps(obj), encoding="utf-8")
+
+payload = {{
+    "status": "SUCCESS",
+    "command": {{
+        "name": "usage",
+        "data": {{
+            "groups": [
+                {{
+                    "name": "Gemini Models",
+                    "buckets": [
+                        {{
+                            "id": "gemini-weekly",
+                            "name": "Weekly Limit Remaining",
+                            "window": "weekly",
+                            "remaining_fraction": 0.42,
+                            "reset_time": "2026-12-13T06:05:11Z",
+                        }},
+                        {{
+                            "id": "gemini-5h",
+                            "name": "Five Hour Limit Remaining",
+                            "window": "5h",
+                            "remaining_fraction": 0.85,
+                            "reset_time": "2026-12-09T07:35:04Z",
+                        }},
+                    ],
+                }},
+                {{
+                    "name": "Claude and GPT models",
+                    "buckets": [
+                        {{
+                            "id": "3p-weekly",
+                            "name": "Weekly Limit Remaining",
+                            "window": "weekly",
+                            "remaining_fraction": 0,
+                            "reset_time": "2026-12-14T14:59:46Z",
+                        }},
+                        {{
+                            "id": "3p-5h",
+                            "name": "Five Hour Limit Remaining",
+                            "window": "5h",
+                            "disabled": True,
+                            "remaining_fraction": 1,
+                        }},
+                    ],
+                }},
+            ]
+        }},
+    }},
+}}
+print(json.dumps(payload))
+"""
+        fake_agy.write_text(script, encoding="utf-8")
+        os.chmod(fake_agy, 0o755)
+        return fake_agy
+
+    def _seed_quota_account(self, alias: str, email: str, rt: str = "rt-init") -> None:
+        self.mod.ensure_accounts_dir()
+        self.mod.write_secret_json(
+            self.mod.ACCOUNTS_DIR / f"{alias}.json",
+            {"auth_method": "consumer", "id_token_email": email, "token": {"refresh_token": rt}},
+        )
+
+    def test_quota_isolated_success_and_cleanup(self) -> None:
+        log_path = self.tmp_path / "agy_calls.jsonl"
+        self._install_fake_agy(log_path)
+        self._seed_quota_account("acctok", "ok@example.com", "rt-ok")
+
+        buf = io.StringIO()
+        with mock.patch.object(self.mod, "read_active_credential", return_value=None), \
+             mock.patch.object(sys, "argv", ["agy-acct", "quota", "acctok", "--json"]), \
+             contextlib.redirect_stdout(buf):
+            rc = self.mod.main()
+
+        self.assertEqual(rc, 0)
+        report = json.loads(buf.getvalue())
+        self.assertEqual(report["version"], self.mod.__version__)
+        acct = report["accounts"][0]
+        self.assertTrue(acct["ok"])
+        self.assertEqual(acct["source"], "saved")
+        self.assertFalse(acct["from_cache"])
+        claude_buckets = acct["groups"][1]["buckets"]
+        self.assertEqual(claude_buckets[0]["remaining_fraction"], 0.0)
+        self.assertTrue(claude_buckets[1]["disabled"])
+
+        calls = [json.loads(line) for line in log_path.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0]["force"], "1")
+        self.assertNotEqual(calls[0]["home"], str(self.tmp_path))
+        self.assertFalse(Path(calls[0]["home"]).exists())
+
+    def test_quota_needs_login_and_exit_code(self) -> None:
+        log_path = self.tmp_path / "agy_calls.jsonl"
+        self._install_fake_agy(log_path)
+        self._seed_quota_account("acctexp", "expired@example.com", "rt-exp")
+
+        buf = io.StringIO()
+        with mock.patch.object(self.mod, "read_active_credential", return_value=None), \
+             mock.patch.object(sys, "argv", ["agy-acct", "quota", "acctexp", "--json"]), \
+             contextlib.redirect_stdout(buf):
+            rc = self.mod.main()
+
+        self.assertEqual(rc, 1)
+        report = json.loads(buf.getvalue())
+        acct = report["accounts"][0]
+        self.assertFalse(acct["ok"])
+        self.assertTrue(acct["needs_login"])
+        self.assertIn("sign in", acct["error"].lower())
+
+    def test_quota_cache_reuse_and_refresh(self) -> None:
+        log_path = self.tmp_path / "agy_calls.jsonl"
+        self._install_fake_agy(log_path)
+        self._seed_quota_account("acctok", "ok@example.com", "rt-ok")
+
+        with mock.patch.object(self.mod, "read_active_credential", return_value=None):
+            buf1 = io.StringIO()
+            with mock.patch.object(sys, "argv", ["agy-acct", "quota", "--json"]), contextlib.redirect_stdout(buf1):
+                self.assertEqual(self.mod.main(), 0)
+            self.assertFalse(json.loads(buf1.getvalue())["accounts"][0]["from_cache"])
+
+            buf2 = io.StringIO()
+            with mock.patch.object(sys, "argv", ["agy-acct", "quota", "--json"]), contextlib.redirect_stdout(buf2):
+                self.assertEqual(self.mod.main(), 0)
+            self.assertTrue(json.loads(buf2.getvalue())["accounts"][0]["from_cache"])
+            self.assertEqual(len(log_path.read_text(encoding="utf-8").splitlines()), 1)
+
+            buf3 = io.StringIO()
+            with mock.patch.object(sys, "argv", ["agy-acct", "quota", "--refresh", "--json"]), contextlib.redirect_stdout(buf3):
+                self.assertEqual(self.mod.main(), 0)
+            self.assertFalse(json.loads(buf3.getvalue())["accounts"][0]["from_cache"])
+            self.assertEqual(len(log_path.read_text(encoding="utf-8").splitlines()), 2)
+
+    def test_quota_token_rotation_writes_back(self) -> None:
+        log_path = self.tmp_path / "agy_calls.jsonl"
+        self._install_fake_agy(log_path)
+        self._seed_quota_account("acctrot", "rotate@example.com", "rt-old")
+
+        buf = io.StringIO()
+        with mock.patch.object(self.mod, "read_active_credential", return_value=None), \
+             mock.patch.object(sys, "argv", ["agy-acct", "quota", "--json"]), \
+             contextlib.redirect_stdout(buf):
+            rc = self.mod.main()
+
+        self.assertEqual(rc, 0)
+        acct = json.loads(buf.getvalue())["accounts"][0]
+        self.assertTrue(acct["token_rotated"])
+
+        acct_path = self.mod.ACCOUNTS_DIR / "acctrot.json"
+        saved = json.loads(acct_path.read_text(encoding="utf-8"))
+        self.assertEqual(saved["token"]["refresh_token"], "rt-rotated")
+        self.assertEqual(stat.S_IMODE(acct_path.stat().st_mode), 0o600)
+
+    def test_quota_active_account_uses_live_path(self) -> None:
+        log_path = self.tmp_path / "agy_calls.jsonl"
+        self._install_fake_agy(log_path)
+        self._seed_quota_account("acctok", "ok@example.com", "rt-ok")
+
+        live_cred = {"id_token_email": "ok@example.com", "token": {"refresh_token": "rt-ok"}}
+        buf = io.StringIO()
+        with mock.patch.object(self.mod, "read_active_credential", return_value=live_cred), \
+             mock.patch.object(sys, "argv", ["agy-acct", "quota", "--json"]), \
+             contextlib.redirect_stdout(buf):
+            rc = self.mod.main()
+
+        self.assertEqual(rc, 0)
+        acct = json.loads(buf.getvalue())["accounts"][0]
+        self.assertEqual(acct["source"], "live")
+        calls = [json.loads(line) for line in log_path.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0]["home"], str(self.tmp_path))
+        self.assertIsNone(calls[0]["force"])
+
+    def test_version_flag_matches_info_plist(self) -> None:
+        res = subprocess.run(
+            [sys.executable, str(CLI_PATH), "--version"],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        self.assertEqual(res.stdout.strip(), f"agy-acct {self.mod.__version__}")
+        plist_path = REPO_ROOT / "macos" / "Resources" / "Info.plist"
+        with plist_path.open("rb") as fh:
+            plist_data = plistlib.load(fh)
+        self.assertEqual(plist_data["CFBundleShortVersionString"], self.mod.__version__)
 
 
 if __name__ == "__main__":

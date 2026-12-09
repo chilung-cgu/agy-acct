@@ -21,6 +21,12 @@ if [[ "$(uname -s)" != "Darwin" ]]; then
   exit 1
 fi
 
+CLI_VERSION_OUTPUT="$(/usr/bin/python3 "${REPO_ROOT}/cli/agy-acct" --version)"
+if [[ "${CLI_VERSION_OUTPUT}" != "agy-acct ${VERSION}" ]]; then
+  echo "Error: CLI __version__ mismatch: expected 'agy-acct ${VERSION}', got '${CLI_VERSION_OUTPUT}'" >&2
+  exit 1
+fi
+
 STAGE_ROOT="$(mktemp -d)"
 cleanup() {
   rm -rf "${STAGE_ROOT}"

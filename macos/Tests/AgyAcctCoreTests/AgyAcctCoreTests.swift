@@ -130,4 +130,109 @@ struct AgyAcctCoreTests {
         #expect(statuses[0].host == "local")
         #expect(statuses[0].reachable == true)
     }
+
+    @Test("Decodes QuotaReport with disabled bucket and error account")
+    func decodeQuotaReport() throws {
+        let json = """
+        {
+          "version": "0.2.0",
+          "generated_at": "2026-12-09T02:35:00Z",
+          "accounts": [
+            {
+              "alias": "work",
+              "email": "work@example.com",
+              "ok": true,
+              "source": "live",
+              "fetched_at": "2026-12-09T02:35:00Z",
+              "from_cache": false,
+              "stale": false,
+              "error": null,
+              "needs_login": false,
+              "token_rotated": false,
+              "groups": [
+                {
+                  "name": "Gemini Models",
+                  "buckets": [
+                    {
+                      "id": "gemini-weekly",
+                      "name": "Weekly Limit Remaining",
+                      "window": "weekly",
+                      "remaining_fraction": 0.45,
+                      "reset_time": "2026-12-13T06:05:11Z"
+                    },
+                    {
+                      "id": "gemini-5h",
+                      "name": "Five Hour Limit Remaining",
+                      "window": "5h",
+                      "remaining_fraction": 0.85,
+                      "reset_time": "2026-12-09T07:35:04Z"
+                    }
+                  ]
+                },
+                {
+                  "name": "Claude and GPT models",
+                  "buckets": [
+                    {
+                      "id": "3p-weekly",
+                      "name": "Weekly Limit Remaining",
+                      "window": "weekly",
+                      "remaining_fraction": 0.12,
+                      "reset_time": "2026-12-14T14:59:46Z"
+                    },
+                    {
+                      "id": "3p-5h",
+                      "name": "Five Hour Limit Remaining",
+                      "window": "5h",
+                      "disabled": true,
+                      "remaining_fraction": 1
+                    }
+                  ]
+                }
+              ]
+            },
+            {
+              "alias": "expired",
+              "email": "expired@example.com",
+              "ok": false,
+              "source": "saved",
+              "error": "Error: Please sign in",
+              "needs_login": true,
+              "groups": []
+            }
+          ]
+        }
+        """
+        let report = try JSONDecoder().decode(QuotaReport.self, from: Data(json.utf8))
+        #expect(report.version == "0.2.0")
+        #expect(report.accounts.count == 2)
+        let work = report.accounts[0]
+        #expect(work.ok == true)
+        #expect(work.groups.count == 2)
+        #expect(work.groups[0].shortName == "Gemini")
+        #expect(work.groups[0].effectiveFraction == 0.45)
+        #expect(work.groups[1].shortName == "Claude/GPT")
+        #expect(work.groups[1].buckets[1].disabled == true)
+        #expect(work.groups[1].effectiveFraction == 0.12)
+
+        let expired = report.accounts[1]
+        #expect(expired.ok == false)
+        #expect(expired.needsLogin == true)
+    }
+
+    @Test("formatCountdown formats days, hours, minutes, and now")
+    func countdownFormatting() {
+        let now = Date(timeIntervalSince1970: 1_700_000_000)
+        #expect(formatCountdown(to: now.addingTimeInterval(2 * 86400 + 3 * 3600 + 30), now: now) == "2d 3h")
+        #expect(formatCountdown(to: now.addingTimeInterval(3 * 3600 + 35 * 60 + 10), now: now) == "3h 35m")
+        #expect(formatCountdown(to: now.addingTimeInterval(12 * 60 + 5), now: now) == "12m")
+        #expect(formatCountdown(to: now.addingTimeInterval(-10), now: now) == "now")
+    }
+
+    @Test("UpdateChecker.isNewer compares semver tags accurately")
+    func updateVersionComparison() {
+        #expect(UpdateChecker.isNewer("v0.3.0", than: "0.2.0") == true)
+        #expect(UpdateChecker.isNewer("0.2.0", than: "0.2.0") == false)
+        #expect(UpdateChecker.isNewer("v0.10.0", than: "0.9.1") == true)
+        #expect(UpdateChecker.isNewer("v0.2.0", than: "dev") == false)
+    }
 }

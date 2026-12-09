@@ -167,6 +167,20 @@ public struct CLIRunner: Sendable {
         throw CLIError.commandFailed(args: args, exitCode: out.exitCode, message: bestErrorMessage(out))
     }
 
+    public func quota(aliases: [String] = [], refresh: Bool = false) async throws -> QuotaReport {
+        var args = ["quota"] + aliases
+        if refresh {
+            args.append("--refresh")
+        }
+        args.append("--json")
+        let out = try await run(args)
+        let trimmed = out.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.hasPrefix("{"), let parsed = try? JSONDecoder().decode(QuotaReport.self, from: Data(trimmed.utf8)) {
+            return parsed
+        }
+        throw CLIError.commandFailed(args: args, exitCode: out.exitCode, message: bestErrorMessage(out))
+    }
+
     public func switchHosts(
         assignments: [String],
         hosts: [String]? = nil,

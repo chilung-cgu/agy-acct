@@ -43,7 +43,7 @@ final class MenuBarController: NSObject {
     private var globalMonitor: Any?
     private var localMonitor: Any?
 
-    private let panelSize = NSSize(width: 396, height: 508)
+    private let panelSize = NSSize(width: 396, height: 600)
 
     init(state: AppState) {
         self.state = state
@@ -87,6 +87,12 @@ final class MenuBarController: NSObject {
         installEventMonitors()
         Task {
             await state.refreshAll()
+        }
+        Task {
+            await state.refreshQuota(force: false)
+        }
+        Task {
+            await state.checkForUpdates(manual: false)
         }
     }
 
