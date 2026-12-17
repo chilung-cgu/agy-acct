@@ -235,4 +235,65 @@ struct AgyAcctCoreTests {
         #expect(UpdateChecker.isNewer("v0.10.0", than: "0.9.1") == true)
         #expect(UpdateChecker.isNewer("v0.2.0", than: "dev") == false)
     }
+
+    @Test("Ready bucket detection distinguishes fresh CD vs active sliding CD")
+    func readyBucketDetection() {
+        let gemWeeklyReady = QuotaBucket(
+            id: "gemini-weekly",
+            name: "Weekly Limit Remaining",
+            window: "weekly",
+            remainingFraction: 1.0,
+            resetTime: "2026-12-24T01:54:34Z",
+            disabled: false,
+            description: ""
+        )
+        let claudeReady = QuotaBucket(
+            id: "3p-weekly",
+            name: "Weekly Limit Remaining",
+            window: "weekly",
+            remainingFraction: 1.0,
+            resetTime: nil,
+            disabled: false,
+            description: nil
+        )
+        let usedBucket = QuotaBucket(
+            id: "gemini-5h",
+            name: "Five Hour Limit Remaining",
+            window: "5h",
+            remainingFraction: 0.85,
+            resetTime: "2026-12-17T06:11:14Z",
+            disabled: false,
+            description: "You have used some of your 5-hour limit."
+        )
+        let disabledBucket = QuotaBucket(
+            id: "3p-5h",
+            name: "Five Hour Limit Remaining",
+            window: "5h",
+            remainingFraction: 1.0,
+            resetTime: nil,
+            disabled: true,
+            description: ""
+        )
+
+        #expect(gemWeeklyReady.isReady == true)
+        #expect(claudeReady.isReady == true)
+        #expect(usedBucket.isReady == false)
+        #expect(disabledBucket.isReady == false)
+
+        let readyAcct = AccountQuota(
+            alias: "ready",
+            ok: true,
+            groups: [QuotaGroup(name: "Gemini Models", buckets: [gemWeeklyReady, usedBucket])]
+        )
+        #expect(readyAcct.isGeminiReady == true)
+        #expect(readyAcct.isGeminiWeeklyReady == true)
+
+        let notReadyAcct = AccountQuota(
+            alias: "used",
+            ok: true,
+            groups: [QuotaGroup(name: "Gemini Models", buckets: [usedBucket])]
+        )
+        #expect(notReadyAcct.isGeminiReady == false)
+        #expect(notReadyAcct.isGeminiWeeklyReady == false)
+    }
 }

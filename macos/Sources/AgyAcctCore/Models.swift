@@ -338,6 +338,14 @@ public struct QuotaBucket: Sendable, Codable, Equatable, Identifiable {
         plain.formatOptions = [.withInternetDateTime]
         return plain.date(from: resetTime)
     }
+
+    public var isReady: Bool {
+        guard !disabled, let rf = remainingFraction, rf >= 0.9999 else {
+            return false
+        }
+        let descEmpty = description?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true
+        return descEmpty || resetTime == nil
+    }
 }
 
 public struct QuotaGroup: Sendable, Codable, Equatable, Identifiable {
@@ -375,6 +383,15 @@ public struct QuotaGroup: Sendable, Codable, Equatable, Identifiable {
     public var effectiveFraction: Double? {
         let fractions = buckets.filter { !$0.disabled }.compactMap(\.remainingFraction)
         return fractions.min()
+    }
+
+    public var hasReadyBucket: Bool {
+        buckets.contains { $0.isReady }
+    }
+
+    public var isFullyReady: Bool {
+        let active = buckets.filter { !$0.disabled }
+        return !active.isEmpty && active.allSatisfy(\.isReady)
     }
 }
 
@@ -445,6 +462,18 @@ public struct AccountQuota: Sendable, Codable, Equatable, Identifiable {
         needsLogin = try c.decodeIfPresent(Bool.self, forKey: .needsLogin) ?? false
         tokenRotated = try c.decodeIfPresent(Bool.self, forKey: .tokenRotated) ?? false
         groups = try c.decodeIfPresent([QuotaGroup].self, forKey: .groups) ?? []
+    }
+
+    public var geminiGroup: QuotaGroup? {
+        groups.first { $0.name.lowercased().contains("gemini") }
+    }
+
+    public var isGeminiReady: Bool {
+        geminiGroup?.hasReadyBucket ?? false
+    }
+
+    public var isGeminiWeeklyReady: Bool {
+        geminiGroup?.buckets.contains { $0.window == "weekly" && $0.isReady } ?? false
     }
 }
 

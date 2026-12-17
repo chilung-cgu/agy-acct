@@ -383,6 +383,61 @@ if email == "rotate@example.com" and tok_path.exists():
     obj["token"]["refresh_token"] = "rt-rotated"
     tok_path.write_text(json.dumps(obj), encoding="utf-8")
 
+if email == "ready@example.com":
+    payload = {{
+        "status": "SUCCESS",
+        "command": {{
+            "name": "usage",
+            "data": {{
+                "groups": [
+                    {{
+                        "name": "Gemini Models",
+                        "buckets": [
+                            {{
+                                "id": "gemini-weekly",
+                                "name": "Weekly Limit Remaining",
+                                "window": "weekly",
+                                "remaining_fraction": 1.0,
+                                "reset_time": "2026-12-24T01:54:34Z",
+                                "description": "",
+                            }},
+                            {{
+                                "id": "gemini-5h",
+                                "name": "Five Hour Limit Remaining",
+                                "window": "5h",
+                                "remaining_fraction": 1.0,
+                                "reset_time": "2026-12-17T06:54:34Z",
+                                "description": "",
+                            }},
+                        ],
+                    }},
+                    {{
+                        "name": "Claude and GPT models",
+                        "buckets": [
+                            {{
+                                "id": "3p-weekly",
+                                "name": "Weekly Limit Remaining",
+                                "window": "weekly",
+                                "remaining_fraction": 0.42,
+                                "reset_time": "2026-12-22T07:41:07Z",
+                                "description": "You have used some of your weekly limit.",
+                            }},
+                            {{
+                                "id": "3p-5h",
+                                "name": "Five Hour Limit Remaining",
+                                "window": "5h",
+                                "disabled": True,
+                                "remaining_fraction": 1,
+                            }},
+                        ],
+                    }},
+                ]
+            }},
+        }},
+    }}
+    print(json.dumps(payload))
+    sys.exit(0)
+
 payload = {{
     "status": "SUCCESS",
     "command": {{
@@ -398,6 +453,7 @@ payload = {{
                             "window": "weekly",
                             "remaining_fraction": 0.42,
                             "reset_time": "2026-12-13T06:05:11Z",
+                            "description": "You have used some of your weekly limit.",
                         }},
                         {{
                             "id": "gemini-5h",
@@ -405,6 +461,7 @@ payload = {{
                             "window": "5h",
                             "remaining_fraction": 0.85,
                             "reset_time": "2026-12-09T07:35:04Z",
+                            "description": "You have used some of your 5-hour limit.",
                         }},
                     ],
                 }},
@@ -565,6 +622,45 @@ print(json.dumps(payload))
         with plist_path.open("rb") as fh:
             plist_data = plistlib.load(fh)
         self.assertEqual(plist_data["CFBundleShortVersionString"], self.mod.__version__)
+
+    def test_quota_ready_detection_and_filter(self) -> None:
+        log_path = self.tmp_path / "agy_calls.jsonl"
+        self._install_fake_agy(log_path)
+        self._seed_quota_account("acctok", "ok@example.com", "rt-ok")
+        self._seed_quota_account("acctready", "ready@example.com", "rt-ready")
+
+        buf_json = io.StringIO()
+        with mock.patch.object(self.mod, "read_active_credential", return_value=None), \
+             mock.patch.object(sys, "argv", ["agy-acct", "quota", "--json"]), \
+             contextlib.redirect_stdout(buf_json):
+            rc = self.mod.main()
+        self.assertEqual(rc, 0)
+        accounts = {a["alias"]: a for a in json.loads(buf_json.getvalue())["accounts"]}
+        ready_gem = accounts["acctready"]["groups"][0]["buckets"]
+        ready_claude = accounts["acctready"]["groups"][1]["buckets"]
+        self.assertTrue(ready_gem[0]["ready"])
+        self.assertTrue(ready_gem[1]["ready"])
+        self.assertFalse(ready_claude[0]["ready"])
+        self.assertFalse(ready_claude[1]["ready"])
+
+        buf_txt = io.StringIO()
+        with mock.patch.object(self.mod, "read_active_credential", return_value=None), \
+             mock.patch.object(sys, "argv", ["agy-acct", "quota", "acctready"]), \
+             contextlib.redirect_stdout(buf_txt):
+            self.assertEqual(self.mod.main(), 0)
+        txt = buf_txt.getvalue()
+        self.assertIn("W 100% (Ready)", txt)
+        self.assertIn("5h 100% (Ready)", txt)
+        gemini_part = txt.split(";")[0]
+        self.assertNotIn("↻", gemini_part)
+
+        buf_filt = io.StringIO()
+        with mock.patch.object(self.mod, "read_active_credential", return_value=None), \
+             mock.patch.object(sys, "argv", ["agy-acct", "quota", "--ready-only", "--json"]), \
+             contextlib.redirect_stdout(buf_filt):
+            self.assertEqual(self.mod.main(), 0)
+        filtered = json.loads(buf_filt.getvalue())["accounts"]
+        self.assertEqual([a["alias"] for a in filtered], ["acctready"])
 
 
 if __name__ == "__main__":

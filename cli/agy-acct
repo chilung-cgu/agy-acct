@@ -42,7 +42,7 @@ from pathlib import Path
 from typing import Any
 from xml.sax.saxutils import escape as xml_escape
 
-__version__ = "0.2.0"
+__version__ = "0.2.1"
 
 ACCOUNTS_DIR = Path.home() / ".gemini" / "antigravity-cli" / "accounts"
 META_FILE = ACCOUNTS_DIR / ".meta.json"
@@ -2107,7 +2107,7 @@ def _normalize_usage(payload: dict[str, Any]) -> list[dict[str, Any]] | None:
                     rf = None
             else:
                 rf = None
-            buckets.append({
+            bucket_dict = {
                 "id": str(b.get("id", "")),
                 "name": str(b.get("name", "")),
                 "window": str(b.get("window", "")),
@@ -2115,7 +2115,9 @@ def _normalize_usage(payload: dict[str, Any]) -> list[dict[str, Any]] | None:
                 "reset_time": b.get("reset_time") if isinstance(b.get("reset_time"), str) else None,
                 "disabled": disabled,
                 "description": str(b.get("description", "")),
-            })
+            }
+            bucket_dict["ready"] = _is_bucket_ready(bucket_dict)
+            buckets.append(bucket_dict)
         groups.append({
             "name": str(g.get("name", "")),
             "buckets": buckets,
@@ -2321,6 +2323,21 @@ def _short_quota_group_name(name: str) -> str:
     return parts[0] if parts else name
 
 
+def _is_bucket_ready(bucket: dict[str, Any]) -> bool:
+    if bucket.get("disabled"):
+        return False
+    rf = bucket.get("remaining_fraction")
+    if rf is None:
+        return False
+    try:
+        if float(rf) < 0.9999:
+            return False
+    except (TypeError, ValueError):
+        return False
+    desc = str(bucket.get("description") or "").strip()
+    return (not desc) or (not bucket.get("reset_time"))
+
+
 def _format_quota_group_summary(group: dict[str, Any], now: dt.datetime) -> str:
     label = _short_quota_group_name(str(group.get("name", "")))
     buckets = group.get("buckets") or []
@@ -2330,6 +2347,9 @@ def _format_quota_group_summary(group: dict[str, Any], now: dt.datetime) -> str:
         wtag = "W" if win == "weekly" else ("5h" if win == "5h" else win)
         if b.get("disabled"):
             parts.append(f"{wtag} —")
+            continue
+        if _is_bucket_ready(b):
+            parts.append(f"{wtag} 100% (Ready)")
             continue
         rf = b.get("remaining_fraction")
         pct = f"{int(round(float(rf) * 100))}%" if rf is not None else "-"
@@ -2452,6 +2472,15 @@ def cmd_quota(args: argparse.Namespace) -> int:
         _save_quota_cache(cache_data)
 
     ordered_accounts = [results_by_alias[alias] for alias, _obj, _m in targets]
+    ready_only = bool(getattr(args, "ready_only", False))
+    if ready_only:
+        ordered_accounts = [
+            item
+            for item in ordered_accounts
+            if (item.get("ok") or item.get("stale"))
+            and any(_is_bucket_ready(b) for g in item.get("groups", []) for b in g.get("buckets", []))
+        ]
+
     report = {
         "version": __version__,
         "generated_at": dt.datetime.now(dt.timezone.utc).isoformat(),
@@ -2462,17 +2491,22 @@ def cmd_quota(args: argparse.Namespace) -> int:
         print(json.dumps(report, ensure_ascii=False, indent=2))
     else:
         if not ordered_accounts:
-            print(f"No saved accounts ({ACCOUNTS_DIR}). Run `agy-acct add <alias>` to sign in and save one.")
+            if ready_only:
+                print("No accounts currently have Ready (100% untouched) quota buckets.")
+            else:
+                print(f"No saved accounts ({ACCOUNTS_DIR}). Run `agy-acct add <alias>` to sign in and save one.")
         else:
             for item in ordered_accounts:
                 alias = item["alias"]
-                if item["ok"]:
+                if item["ok"] or item.get("stale"):
                     summary = "  ;  ".join(_format_quota_group_summary(g, now) for g in item.get("groups", []))
                     tags: list[str] = []
                     if item.get("from_cache"):
                         tags.append("cached")
                     if item.get("token_rotated"):
                         tags.append("token-updated")
+                    if item.get("stale"):
+                        tags.append("stale")
                     suffix = f" [{' '.join(tags)}]" if tags else ""
                     print(f"{alias:20s} {summary}{suffix}")
                 else:
@@ -2607,6 +2641,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp_quota.add_argument("aliases", nargs="*", help="Optional account aliases/emails (default: all saved accounts)")
     sp_quota.add_argument("--json", action="store_true", help="Output JSON")
     sp_quota.add_argument("--refresh", action="store_true", help="Bypass quota cache and query all accounts fresh")
+    sp_quota.add_argument("--ready-only", action="store_true", help="Show only accounts with at least one Ready (untouched full) bucket")
     sp_quota.add_argument("--max-age", type=int, default=600, help="Cache TTL in seconds (default: 600)")
     sp_quota.add_argument("--jobs", type=int, default=4, help="Max concurrent quota queries (default: 4)")
     sp_quota.add_argument("--timeout", type=int, default=30, help="Per-account query timeout in seconds (default: 30)")

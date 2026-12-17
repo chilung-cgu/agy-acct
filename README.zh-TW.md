@@ -173,12 +173,13 @@ agy-acct set local=work --default personal
 不必切換目前使用中的帳號，即可一次查詢所有已儲存帳號的每週與 5 小時剩餘額度及重置倒數時間：
 
 ```zsh
-agy-acct quota            # 預設使用 10 分鐘快取（~/.cache/agy-acct/quota.json）
-agy-acct quota --refresh  # 忽略快取，重新向官方查詢全部帳號
-agy-acct quota --json     # 輸出結構化 JSON
+agy-acct quota              # 預設使用 10 分鐘快取（~/.cache/agy-acct/quota.json）
+agy-acct quota --refresh    # 忽略快取，重新向官方查詢全部帳號
+agy-acct quota --ready-only # 只列出尚有 untouched 100%（Ready 待起算）額度的帳號
+agy-acct quota --json       # 輸出結構化 JSON
 ```
 
-在 macOS 選單列 App 的 **Accounts** 分頁中，可直接看到各組模型（Gemini 與 Claude/GPT）的色彩進度條與即時倒數時間，並支援依 **Name**、**Most Gemini left** 或 **Most Claude left** 排序；**Hosts** 分頁的 `Switch` 選單也會一併顯示精簡額度。
+在 macOS 選單列 App 的 **Accounts** 分頁中，可直接看到各組模型（Gemini 與 Claude/GPT）的色彩進度條與即時倒數時間；對於剛重置回到 `100%`、尚未送出第一筆請求起算冷卻的區間，會自動標示為 **`Ready`**（並略過尚未真正開始的假性滑動倒數）。工具列支援一鍵切換 **Ready** 篩選與依 **Name**、**Gemini Ready**、**Most Gemini left**、**Most Claude left** 排序；**Hosts** 分頁的 `Switch` 選單也會一併顯示精簡額度。
 
 ### 運作方式與合規性說明
 

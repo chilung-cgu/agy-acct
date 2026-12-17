@@ -12,6 +12,7 @@ enum MainTab: String, CaseIterable, Identifiable {
 
 enum AccountSortMode: String, CaseIterable, Identifiable {
     case name = "Name"
+    case geminiReady = "Gemini Ready"
     case gemini = "Most Gemini left"
     case claude = "Most Claude left"
 
@@ -48,6 +49,7 @@ final class PopoverFormModel {
     var newHostSshTarget: String = ""
     var accountSort: AccountSortMode = .name
     var showAddAccount: Bool = false
+    var readyOnlyFilter: Bool = false
 }
 
 struct PopoverRootView: View {
@@ -386,17 +388,38 @@ struct PopoverRootView: View {
     // MARK: - Accounts Tab
 
     private var sortedAccounts: [AccountItem] {
+        let base: [AccountItem]
+        if form.readyOnlyFilter {
+            base = state.accounts.filter { state.quotaByAlias[$0.alias]?.isGeminiReady == true }
+        } else {
+            base = state.accounts
+        }
+
         switch form.accountSort {
         case .name:
-            return state.accounts
+            return base
+        case .geminiReady:
+            return base.sorted { lhs, rhs in
+                let lq = state.quotaByAlias[lhs.alias]
+                let rq = state.quotaByAlias[rhs.alias]
+                let lw = lq?.isGeminiWeeklyReady ?? false
+                let rw = rq?.isGeminiWeeklyReady ?? false
+                if lw != rw { return lw && !rw }
+                let lr = lq?.isGeminiReady ?? false
+                let rr = rq?.isGeminiReady ?? false
+                if lr != rr { return lr && !rr }
+                let lFrac = groupFraction(alias: lhs.alias, keyword: "gemini")
+                let rFrac = groupFraction(alias: rhs.alias, keyword: "gemini")
+                return compareOptionalDescending(lFrac, rFrac, lhsAlias: lhs.alias, rhsAlias: rhs.alias)
+            }
         case .gemini:
-            return state.accounts.sorted { lhs, rhs in
+            return base.sorted { lhs, rhs in
                 let l = groupFraction(alias: lhs.alias, keyword: "gemini")
                 let r = groupFraction(alias: rhs.alias, keyword: "gemini")
                 return compareOptionalDescending(l, r, lhsAlias: lhs.alias, rhsAlias: rhs.alias)
             }
         case .claude:
-            return state.accounts.sorted { lhs, rhs in
+            return base.sorted { lhs, rhs in
                 let l = groupFraction(alias: lhs.alias, keyword: "claude")
                 let r = groupFraction(alias: rhs.alias, keyword: "claude")
                 return compareOptionalDescending(l, r, lhsAlias: lhs.alias, rhsAlias: rhs.alias)
@@ -431,7 +454,11 @@ struct PopoverRootView: View {
         for g in quota.groups {
             guard let frac = g.effectiveFraction else { continue }
             let shortKey = g.shortName.hasPrefix("Gemini") ? "G" : (g.shortName.hasPrefix("Claude") ? "C" : String(g.shortName.prefix(1)))
-            parts.append("\(shortKey) \(Int((frac * 100).rounded()))%")
+            if g.shortName.hasPrefix("Gemini") && g.isFullyReady {
+                parts.append("G 100% (Ready)")
+            } else {
+                parts.append("\(shortKey) \(Int((frac * 100).rounded()))%")
+            }
         }
         if parts.isEmpty {
             return "\(acct.alias) (\(acct.email))"
@@ -478,6 +505,7 @@ struct PopoverRootView: View {
             .background(cardBackground)
 
             if !state.accounts.isEmpty {
+                let geminiReadyCount = state.accounts.filter { state.quotaByAlias[$0.alias]?.isGeminiReady == true }.count
                 HStack(spacing: 8) {
                     Text("Quota")
                         .font(.caption.weight(.semibold))
@@ -492,6 +520,23 @@ struct PopoverRootView: View {
                     }
 
                     Spacer()
+
+                    if geminiReadyCount > 0 || form.readyOnlyFilter {
+                        Button {
+                            form.readyOnlyFilter.toggle()
+                        } label: {
+                            Text("Ready (\(geminiReadyCount))")
+                                .font(.caption2.weight(.medium))
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(
+                                    Capsule().fill(form.readyOnlyFilter ? Color.teal.opacity(0.26) : Color.secondary.opacity(0.14))
+                                )
+                                .foregroundStyle(form.readyOnlyFilter ? .teal : .secondary)
+                        }
+                        .buttonStyle(.borderless)
+                        .help("Show only accounts with untouched 100% Gemini quota")
+                    }
 
                     Menu {
                         ForEach(AccountSortMode.allCases) { mode in
@@ -670,6 +715,25 @@ struct PopoverRootView: View {
             Text("\(winLabel) —")
                 .font(.caption2.monospaced())
                 .foregroundStyle(.secondary)
+        } else if bucket.isReady {
+            HStack(spacing: 3) {
+                Text(winLabel)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                ProgressView(value: 1.0)
+                    .progressViewStyle(.linear)
+                    .tint(.green)
+                    .frame(width: 44)
+                Text("100%")
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(.green)
+                Text("Ready")
+                    .font(.caption2.weight(.medium))
+                    .padding(.horizontal, 4)
+                    .padding(.vertical, 1)
+                    .background(Capsule().fill(Color.teal.opacity(0.18)))
+                    .foregroundStyle(.teal)
+            }
         } else if let rf = bucket.remainingFraction {
             let clamped = min(max(rf, 0), 1)
             let pct = Int((clamped * 100).rounded())

@@ -173,12 +173,13 @@ agy-acct set local=work --default personal
 Check remaining weekly and 5-hour quotas plus reset countdowns across all saved accounts without switching your active session:
 
 ```sh
-agy-acct quota            # uses 10-minute cache (~/.cache/agy-acct/quota.json)
-agy-acct quota --refresh  # bypass cache and query all saved accounts
-agy-acct quota --json     # structured JSON output
+agy-acct quota              # uses 10-minute cache (~/.cache/agy-acct/quota.json)
+agy-acct quota --refresh    # bypass cache and query all saved accounts
+agy-acct quota --ready-only # show only accounts with untouched 100% (Ready) buckets
+agy-acct quota --json       # structured JSON output
 ```
 
-In the macOS menu bar app, open the **Accounts** tab to view color-coded progress bars, live reset countdowns, and sort accounts by **Name**, **Most Gemini left**, or **Most Claude left**. Compact quota percentages also appear in the **Hosts** tab `Switch` menu.
+In the macOS menu bar app, open the **Accounts** tab to view color-coded progress bars, live reset countdowns, and a **Ready** badge on untouched `100%` buckets whose rolling cooldown has not started yet (suppressing misleading sliding reset timestamps). Use the toolbar to toggle the **Ready** filter or sort by **Name**, **Gemini Ready**, **Most Gemini left**, or **Most Claude left**. Compact quota percentages also appear in the **Hosts** tab `Switch` menu.
 
 ### How It Works & Terms of Service Compliance
 
