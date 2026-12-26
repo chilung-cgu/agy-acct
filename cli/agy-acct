@@ -43,7 +43,7 @@ from pathlib import Path
 from typing import Any
 from xml.sax.saxutils import escape as xml_escape
 
-__version__ = "0.2.2"
+__version__ = "0.2.3"
 
 ACCOUNTS_DIR = Path.home() / ".gemini" / "antigravity-cli" / "accounts"
 META_FILE = ACCOUNTS_DIR / ".meta.json"
