@@ -328,15 +328,17 @@ public struct QuotaBucket: Sendable, Codable, Equatable, Identifiable {
     }
 
     public var resetDate: Date? {
-        guard let resetTime, !resetTime.isEmpty else { return nil }
+        guard let resetTime else { return nil }
+        let trimmed = resetTime.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
         let withFrac = ISO8601DateFormatter()
         withFrac.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        if let d = withFrac.date(from: resetTime) {
+        if let d = withFrac.date(from: trimmed) {
             return d
         }
         let plain = ISO8601DateFormatter()
         plain.formatOptions = [.withInternetDateTime]
-        return plain.date(from: resetTime)
+        return plain.date(from: trimmed)
     }
 
     public var displayedPercent: Int? {
@@ -346,7 +348,7 @@ public struct QuotaBucket: Sendable, Codable, Equatable, Identifiable {
     }
 
     public var isReady: Bool {
-        guard !disabled, let rf = remainingFraction, rf >= 0.9999 else {
+        guard !disabled, let rf = remainingFraction, rf.isFinite, rf >= 0.9999 else {
             return false
         }
         let descEmpty = description?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true

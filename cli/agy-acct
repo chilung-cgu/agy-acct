@@ -948,6 +948,7 @@ def resolve_exact_account(query: str) -> tuple[str, dict[str, Any], dict[str, An
     raise KeyError(f"No exact match for {query!r} (enter full alias or email to remove).")
 
 
+_ISO_COMPACT_TZ_RE = re.compile(r"([+-]\d{2})(\d{2})$")
 _ISO_FRAC_RE = re.compile(r"(\.\d+)(?=[+-]\d{2}:\d{2}$|$)")
 
 
@@ -957,6 +958,8 @@ def _parse_iso_dt(raw: Any) -> dt.datetime | None:
     s = raw.strip()
     if s.endswith(("Z", "z")):
         s = s[:-1] + "+00:00"
+    else:
+        s = _ISO_COMPACT_TZ_RE.sub(r"\1:\2", s)
 
     def _norm_frac(match: re.Match[str]) -> str:
         digits = match.group(1)[1:]
@@ -2340,17 +2343,21 @@ def _is_bucket_ready(bucket: dict[str, Any]) -> bool:
     if rf is None:
         return False
     try:
-        if float(rf) < 0.9999:
-            return False
+        val = float(rf)
     except (TypeError, ValueError):
         return False
+    if not math.isfinite(val) or val < 0.9999:
+        return False
     desc = str(bucket.get("description") or "").strip()
-    return (not desc) or (not bucket.get("reset_time"))
+    reset = str(bucket.get("reset_time") or "").strip()
+    return (not desc) or (not reset)
 
 
 def _displayed_percent(rf: float) -> int:
     clamped = min(max(float(rf), 0.0), 1.0)
-    return int(math.floor(clamped * 100.0 + 0.5))
+    scaled = clamped * 100.0
+    whole = math.floor(scaled)
+    return int(whole + 1 if (scaled - whole) >= 0.5 else whole)
 
 
 def _quota_group_by_keyword(item: dict[str, Any], keyword: str) -> dict[str, Any] | None:
@@ -2479,7 +2486,14 @@ def _format_quota_group_summary(group: dict[str, Any], now: dt.datetime) -> str:
             parts.append(f"{wtag} 100% (Ready)")
             continue
         rf = b.get("remaining_fraction")
-        pct = f"{_displayed_percent(float(rf))}%" if rf is not None else "-"
+        pct = "-"
+        if rf is not None:
+            try:
+                val = float(rf)
+            except (TypeError, ValueError):
+                val = float("nan")
+            if math.isfinite(val):
+                pct = f"{_displayed_percent(val)}%"
         cd = _format_quota_countdown(b.get("reset_time"), now=now)
         parts.append(f"{wtag} {pct}" + (f" ↻{cd}" if cd else ""))
     return f"{label} " + " | ".join(parts) if parts else label

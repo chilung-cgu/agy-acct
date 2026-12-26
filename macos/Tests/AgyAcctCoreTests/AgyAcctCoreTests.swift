@@ -564,4 +564,65 @@ struct AgyAcctCoreTests {
         #expect(switchMenuLabel(for: errAcct, quota: errQuota, now: now) == "broken (broken@example.com)")
         #expect(switchMenuLabel(for: errAcct, quota: nil, now: now) == "broken (broken@example.com)")
     }
+
+    @Test("QuotaBucket rejects non-finite fractions and trims whitespace resetTime")
+    func quotaBucketEdgeCases() {
+        let infBucket = QuotaBucket(
+            id: "w",
+            name: "Weekly",
+            window: "weekly",
+            remainingFraction: .infinity,
+            resetTime: nil,
+            disabled: false,
+            description: ""
+        )
+        #expect(infBucket.isReady == false)
+        #expect(infBucket.displayedPercent == nil)
+
+        let nanBucket = QuotaBucket(
+            id: "w",
+            name: "Weekly",
+            window: "weekly",
+            remainingFraction: .nan,
+            resetTime: nil,
+            disabled: false,
+            description: ""
+        )
+        #expect(nanBucket.isReady == false)
+        #expect(nanBucket.displayedPercent == nil)
+
+        let wsResetBucket = QuotaBucket(
+            id: "w",
+            name: "Weekly",
+            window: "weekly",
+            remainingFraction: 1.0,
+            resetTime: "   ",
+            disabled: false,
+            description: "used"
+        )
+        #expect(wsResetBucket.isReady == true)
+        #expect(wsResetBucket.resetDate == nil)
+
+        let justBelowHalf = QuotaBucket(
+            id: "w",
+            name: "Weekly",
+            window: "weekly",
+            remainingFraction: 0.004999999999999999,
+            resetTime: "2026-12-28T00:00:00Z",
+            disabled: false,
+            description: "used"
+        )
+        #expect(justBelowHalf.displayedPercent == 0)
+
+        let nanoResetBucket = QuotaBucket(
+            id: "w",
+            name: "Weekly",
+            window: "weekly",
+            remainingFraction: 0.5,
+            resetTime: "2026-12-28T12:00:00.123456789Z",
+            disabled: false,
+            description: "used"
+        )
+        #expect(nanoResetBucket.resetDate != nil)
+    }
 }

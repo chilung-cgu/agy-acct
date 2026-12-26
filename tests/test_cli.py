@@ -850,6 +850,42 @@ print(json.dumps(payload))
                 self.mod.main()
             self.assertEqual(ctx.exception.code, 2)
 
+    def test_quota_parity_edge_cases(self) -> None:
+        # Whitespace reset_time treated identically to None/empty (Ready -> Tier 2)
+        ws_bucket = {"remaining_fraction": 1.0, "description": "used", "reset_time": "   "}
+        self.assertTrue(self.mod._is_bucket_ready(ws_bucket))
+        ws_item = self._make_quota_entry("ws_ready", gem_weekly_rf=1.0, gem_weekly_reset="   ", gem_weekly_desc="used")
+        self.assertEqual(self.mod._gemini_cd_sort_key(ws_item)[0], 2)
+
+        # Non-finite fractions must never be marked Ready and must not crash text formatting
+        for bad_rf in (float("nan"), float("inf"), float("-inf")):
+            self.assertFalse(self.mod._is_bucket_ready({"remaining_fraction": bad_rf, "description": "", "reset_time": None}))
+            summary = self.mod._format_quota_group_summary(
+                {"name": "Gemini Models", "buckets": [{"window": "weekly", "remaining_fraction": bad_rf, "description": "used", "reset_time": "2026-12-28T00:00:00Z"}]},
+                dt.datetime(2026, 12, 26, 0, 0, tzinfo=dt.timezone.utc),
+            )
+            self.assertIn("W -", summary)
+        bad_str_summary = self.mod._format_quota_group_summary(
+            {"name": "Gemini Models", "buckets": [{"window": "weekly", "remaining_fraction": "corrupt", "description": "used", "reset_time": None}]},
+            dt.datetime(2026, 12, 26, 0, 0, tzinfo=dt.timezone.utc),
+        )
+        self.assertIn("W -", bad_str_summary)
+
+        # Exact half-away-from-zero rounding avoids IEEE 754 nextafter(0.5, 0) + 0.5 == 1.0 drift
+        just_below_half = 0.004999999999999999
+        self.assertEqual(self.mod._displayed_percent(just_below_half), 0)
+        self.assertEqual(self.mod._displayed_percent(0.005), 1)
+        below_item = self._make_quota_entry("below_half", gem_weekly_rf=just_below_half, gem_weekly_reset="2026-12-27T00:00:00Z")
+        self.assertEqual(self.mod._gemini_cd_sort_key(below_item)[0], 3)
+
+        # Compact timezone offsets (+0800) parse identically on Python 3.9 and 3.11+
+        parsed_compact = self.mod._parse_iso_dt("2026-12-28T12:00:00+0800")
+        self.assertIsNotNone(parsed_compact)
+        self.assertEqual(parsed_compact, dt.datetime(2026, 12, 28, 4, 0, tzinfo=dt.timezone.utc))
+        parsed_compact_frac = self.mod._parse_iso_dt("2026-12-28T12:00:00.123+0800")
+        self.assertIsNotNone(parsed_compact_frac)
+        self.assertEqual(parsed_compact_frac, dt.datetime(2026, 12, 28, 4, 0, 0, 123000, tzinfo=dt.timezone.utc))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -84,9 +84,10 @@ struct PopoverRootView: View {
             RoundedRectangle(cornerRadius: 14, style: .continuous)
                 .strokeBorder(Color.primary.opacity(0.14), lineWidth: 1)
         )
-        .onChange(of: state.accounts) { _, _ in
-            if form.bulkAlias.isEmpty, let first = switchMenuAccounts.first {
-                form.bulkAlias = first.alias
+        .onChange(of: state.accounts) { _, newAccounts in
+            let validAliases = Set(newAccounts.map(\.alias))
+            if form.bulkAlias.isEmpty || !validAliases.contains(form.bulkAlias) {
+                form.bulkAlias = switchMenuAccounts.first?.alias ?? ""
             }
         }
         .onChange(of: form.selectedTab) { _, tab in
@@ -430,20 +431,29 @@ struct PopoverRootView: View {
                     guard let q = state.quotaByAlias[acct.alias], q.hasUsableQuota else { return false }
                     return q.isGeminiReady
                 }.count
-                HStack(spacing: 8) {
-                    Text("Quota")
-                        .font(.caption.weight(.semibold))
-                    if let qUpdated = state.quotaUpdated {
-                        Text(qUpdated, style: .relative)
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                    } else {
-                        Text("Not fetched")
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
+                HStack(spacing: 6) {
+                    HStack(spacing: 4) {
+                        Text("Quota")
+                            .font(.caption.weight(.semibold))
+                            .lineLimit(1)
+                            .fixedSize()
+                        if let qUpdated = state.quotaUpdated {
+                            Text(qUpdated, style: .relative)
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+                                .minimumScaleFactor(0.85)
+                        } else {
+                            Text("Not fetched")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+                                .minimumScaleFactor(0.85)
+                        }
                     }
-
-                    Spacer()
+                    .frame(maxWidth: .infinity, alignment: .leading)
 
                     if geminiReadyCount > 0 || form.readyOnlyFilter {
                         Button {
@@ -451,6 +461,7 @@ struct PopoverRootView: View {
                         } label: {
                             Text("Ready (\(geminiReadyCount))")
                                 .font(.caption2.weight(.medium))
+                                .lineLimit(1)
                                 .padding(.horizontal, 6)
                                 .padding(.vertical, 2)
                                 .background(
@@ -459,6 +470,7 @@ struct PopoverRootView: View {
                                 .foregroundStyle(form.readyOnlyFilter ? .teal : .secondary)
                         }
                         .buttonStyle(.borderless)
+                        .fixedSize()
                         .help("Show only accounts with untouched 100% Gemini quota")
                     }
 
@@ -494,6 +506,7 @@ struct PopoverRootView: View {
                         }
                     }
                     .buttonStyle(.borderless)
+                    .fixedSize()
                     .help("Refresh quota for all accounts")
                     .disabled(state.quotaLoading)
                 }
@@ -658,9 +671,8 @@ struct PopoverRootView: View {
                     .background(Capsule().fill(Color.teal.opacity(0.18)))
                     .foregroundStyle(.teal)
             }
-        } else if let rf = bucket.remainingFraction {
+        } else if let rf = bucket.remainingFraction, rf.isFinite, let pct = bucket.displayedPercent {
             let clamped = min(max(rf, 0), 1)
-            let pct = Int((clamped * 100).rounded())
             HStack(spacing: 3) {
                 Text(winLabel)
                     .font(.caption2)
