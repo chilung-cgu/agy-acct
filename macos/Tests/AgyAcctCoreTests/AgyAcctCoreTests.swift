@@ -296,4 +296,272 @@ struct AgyAcctCoreTests {
         #expect(notReadyAcct.isGeminiReady == false)
         #expect(notReadyAcct.isGeminiWeeklyReady == false)
     }
+
+    private func makeAccount(_ alias: String) -> AccountItem {
+        AccountItem(
+            alias: alias,
+            email: "\(alias)@example.com",
+            updatedDisplay: "2026-12-26 00:00",
+            rtHash: "h-\(alias)",
+            active: false,
+            activeExact: false
+        )
+    }
+
+    private func makeQuota(
+        alias: String,
+        ok: Bool = true,
+        stale: Bool = false,
+        needsLogin: Bool = false,
+        error: String? = nil,
+        weeklyFraction: Double? = 0.5,
+        weeklyReset: String? = "2026-12-28T00:00:00Z",
+        weeklyDesc: String? = "You have used some of your weekly limit.",
+        includeWeekly: Bool = true,
+        fiveHourFraction: Double? = 1.0,
+        fiveHourDesc: String? = "",
+        claudeFraction: Double? = 1.0
+    ) -> AccountQuota {
+        var gemBuckets: [QuotaBucket] = []
+        if includeWeekly {
+            gemBuckets.append(
+                QuotaBucket(
+                    id: "gemini-weekly",
+                    name: "Weekly Limit Remaining",
+                    window: "weekly",
+                    remainingFraction: weeklyFraction,
+                    resetTime: weeklyReset,
+                    disabled: false,
+                    description: weeklyDesc
+                )
+            )
+        }
+        gemBuckets.append(
+            QuotaBucket(
+                id: "gemini-5h",
+                name: "Five Hour Limit Remaining",
+                window: "5h",
+                remainingFraction: fiveHourFraction,
+                resetTime: "2026-12-27T05:00:00Z",
+                disabled: false,
+                description: fiveHourDesc
+            )
+        )
+        let groups: [QuotaGroup]
+        if ok || stale {
+            groups = [
+                QuotaGroup(name: "Gemini Models", buckets: gemBuckets),
+                QuotaGroup(
+                    name: "Claude and GPT models",
+                    buckets: [
+                        QuotaBucket(
+                            id: "3p-weekly",
+                            name: "Weekly Limit Remaining",
+                            window: "weekly",
+                            remainingFraction: claudeFraction,
+                            resetTime: nil,
+                            disabled: false,
+                            description: ""
+                        ),
+                    ]
+                ),
+            ]
+        } else {
+            groups = []
+        }
+        return AccountQuota(
+            alias: alias,
+            email: "\(alias)@example.com",
+            ok: ok,
+            stale: stale,
+            error: error,
+            needsLogin: needsLogin,
+            groups: groups
+        )
+    }
+
+    @Test("Gemini CD Soonest enforces 4-tier ordering and 0.3% rounding edge case")
+    func geminiCdSoonestFourTiers() {
+        let aliases = [
+            "t4_missing",
+            "t4_no_weekly",
+            "t3_zero_same_b",
+            "t2_ready_z",
+            "t1_same_low_b",
+            "t4_err",
+            "t3_tiny_soon",
+            "t1_full_active",
+            "t4_login",
+            "t1_same_high",
+            "t2_ready_a",
+            "t1_early_low",
+            "t3_zero_same_a",
+            "t1_half_pct",
+            "t4_no_reset",
+            "t1_same_low_a",
+            "t1_stale",
+            "t3_zero_mid",
+        ]
+        let accounts = aliases.map(makeAccount)
+        let quotas: [String: AccountQuota] = [
+            "t1_early_low": makeQuota(alias: "t1_early_low", weeklyFraction: 0.20, weeklyReset: "2026-12-27T01:00:00Z"),
+            "t1_same_high": makeQuota(alias: "t1_same_high", weeklyFraction: 0.80, weeklyReset: "2026-12-28T00:00:00Z"),
+            "t1_same_low_a": makeQuota(alias: "t1_same_low_a", weeklyFraction: 0.40, weeklyReset: "2026-12-28T00:00:00Z"),
+            "t1_same_low_b": makeQuota(alias: "t1_same_low_b", weeklyFraction: 0.40, weeklyReset: "2026-12-28T00:00:00Z"),
+            "t1_half_pct": makeQuota(alias: "t1_half_pct", weeklyFraction: 0.005, weeklyReset: "2026-12-28T06:00:00.5Z"),
+            "t1_full_active": makeQuota(alias: "t1_full_active", weeklyFraction: 1.0, weeklyReset: "2026-12-28T12:00:00Z", weeklyDesc: "You have used some of your weekly limit."),
+            "t1_stale": makeQuota(alias: "t1_stale", ok: false, stale: true, weeklyFraction: 0.60, weeklyReset: "2026-12-29T00:00:00Z"),
+            "t2_ready_a": makeQuota(alias: "t2_ready_a", weeklyFraction: 1.0, weeklyReset: "2026-12-26T00:00:00Z", weeklyDesc: ""),
+            "t2_ready_z": makeQuota(alias: "t2_ready_z", weeklyFraction: 1.0, weeklyReset: nil, weeklyDesc: ""),
+            "t3_tiny_soon": makeQuota(alias: "t3_tiny_soon", weeklyFraction: 0.003, weeklyReset: "2026-12-27T00:00:00Z"),
+            "t3_zero_mid": makeQuota(alias: "t3_zero_mid", weeklyFraction: 0.0, weeklyReset: "2026-12-28T00:00:00Z"),
+            "t3_zero_same_a": makeQuota(alias: "t3_zero_same_a", weeklyFraction: 0.0, weeklyReset: "2026-12-29T00:00:00Z"),
+            "t3_zero_same_b": makeQuota(alias: "t3_zero_same_b", weeklyFraction: 0.0, weeklyReset: "2026-12-29T00:00:00Z"),
+            "t4_err": makeQuota(alias: "t4_err", ok: false, error: "timed out"),
+            "t4_login": makeQuota(alias: "t4_login", ok: false, needsLogin: true, error: "Please sign in"),
+            "t4_no_reset": makeQuota(alias: "t4_no_reset", weeklyFraction: 0.50, weeklyReset: nil, weeklyDesc: "used"),
+            "t4_no_weekly": makeQuota(alias: "t4_no_weekly", includeWeekly: false),
+        ]
+
+        let sorted = sortAccounts(accounts, quotaByAlias: quotas, mode: .geminiCdSoonest, readyOnly: false)
+        #expect(sorted.map(\.alias) == [
+            "t1_early_low",
+            "t1_same_high",
+            "t1_same_low_a",
+            "t1_same_low_b",
+            "t1_half_pct",
+            "t1_full_active",
+            "t1_stale",
+            "t2_ready_a",
+            "t2_ready_z",
+            "t3_tiny_soon",
+            "t3_zero_mid",
+            "t3_zero_same_a",
+            "t3_zero_same_b",
+            "t4_err",
+            "t4_login",
+            "t4_missing",
+            "t4_no_reset",
+            "t4_no_weekly",
+        ])
+
+        // Hosts Switch menu uses readyOnly: false so all accounts remain selectable,
+        // while Accounts tab readyOnly: true hides non-Ready accounts.
+        let readyFiltered = sortAccounts(accounts, quotaByAlias: quotas, mode: .geminiCdSoonest, readyOnly: true)
+        #expect(readyFiltered.count < sorted.count)
+        #expect(readyFiltered.contains { $0.alias == "t2_ready_a" })
+        #expect(!readyFiltered.contains { $0.alias == "t4_err" })
+    }
+
+    @Test("Sort modes and UserDefaults persistence work in isolated suite")
+    @MainActor
+    func sortPersistenceAndAllModes() {
+        let suiteName = "io.github.agy-acct.tests.\(UUID().uuidString)"
+        guard let defaults = UserDefaults(suiteName: suiteName) else {
+            Issue.record("Failed to create isolated UserDefaults suite")
+            return
+        }
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        // Default when unset is .name
+        #expect(AccountSortMode.load(from: defaults) == .name)
+
+        let state1 = AppState(cliPath: nil, userDefaults: defaults)
+        #expect(state1.accountSort == .name)
+        state1.accountSort = .geminiCdSoonest
+        #expect(defaults.string(forKey: AccountSortMode.defaultsKey) == "cd")
+
+        // New AppState instance restores last chosen sort mode
+        let state2 = AppState(cliPath: nil, userDefaults: defaults)
+        #expect(state2.accountSort == .geminiCdSoonest)
+
+        // Unknown stored value falls back cleanly to .name
+        defaults.set("unknown-sort-mode", forKey: AccountSortMode.defaultsKey)
+        #expect(AccountSortMode.load(from: defaults) == .name)
+
+        // Verify AppState.sortedAccounts applies sort without hiding when readyOnly == false
+        state2.accounts = [makeAccount("b_used"), makeAccount("a_ready"), makeAccount("c_claude")]
+        state2.quotaByAlias = [
+            "b_used": makeQuota(alias: "b_used", weeklyFraction: 0.40, weeklyReset: "2026-12-27T01:00:00Z", claudeFraction: 0.20),
+            "a_ready": makeQuota(alias: "a_ready", weeklyFraction: 1.0, weeklyReset: nil, weeklyDesc: "", claudeFraction: 0.50),
+            "c_claude": makeQuota(alias: "c_claude", weeklyFraction: 0.80, weeklyReset: "2026-12-30T01:00:00Z", claudeFraction: 0.95),
+        ]
+        #expect(state2.sortedAccounts(readyOnly: false).map(\.alias) == ["b_used", "c_claude", "a_ready"])
+        state2.accountSort = .claude
+        #expect(state2.sortedAccounts(readyOnly: false).map(\.alias) == ["c_claude", "a_ready", "b_used"])
+        state2.accountSort = .gemini
+        #expect(state2.sortedAccounts(readyOnly: false).map(\.alias) == ["a_ready", "c_claude", "b_used"])
+        state2.accountSort = .geminiReady
+        #expect(state2.sortedAccounts(readyOnly: false).map(\.alias) == ["a_ready", "c_claude", "b_used"])
+        state2.accountSort = .name
+        #expect(state2.sortedAccounts(readyOnly: false).map(\.alias) == ["a_ready", "b_used", "c_claude"])
+    }
+
+    @Test("switchMenuLabel shows Gemini weekly countdown and handles Ready/depleted/error states")
+    func switchMenuLabelFormatting() {
+        let now = ISO8601DateFormatter().date(from: "2026-12-26T00:00:00Z")!
+
+        let activeAcct = makeAccount("work")
+        let activeQuota = makeQuota(
+            alias: "work",
+            weeklyFraction: 0.83,
+            weeklyReset: "2026-12-30T11:30:00Z",
+            weeklyDesc: "used",
+            fiveHourFraction: 1.0,
+            fiveHourDesc: "",
+            claudeFraction: 1.0
+        )
+        #expect(switchMenuLabel(for: activeAcct, quota: activeQuota, now: now) == "work · G 83% ↻4d 11h · C 100%")
+
+        let readyAcct = makeAccount("fresh")
+        let readyQuota = makeQuota(
+            alias: "fresh",
+            weeklyFraction: 1.0,
+            weeklyReset: "2027-01-02T00:00:00Z",
+            weeklyDesc: "",
+            fiveHourFraction: 1.0,
+            fiveHourDesc: "",
+            claudeFraction: 0.42
+        )
+        #expect(switchMenuLabel(for: readyAcct, quota: readyQuota, now: now) == "fresh · G 100% (Ready) · C 42%")
+
+        let weeklyReady5hUsedAcct = makeAccount("mixed")
+        let weeklyReady5hUsedQuota = makeQuota(
+            alias: "mixed",
+            weeklyFraction: 1.0,
+            weeklyReset: "2027-01-02T00:00:00Z",
+            weeklyDesc: "",
+            fiveHourFraction: 0.85,
+            fiveHourDesc: "used 5h",
+            claudeFraction: 1.0
+        )
+        #expect(switchMenuLabel(for: weeklyReady5hUsedAcct, quota: weeklyReady5hUsedQuota, now: now) == "mixed · G 85% · C 100%")
+
+        let depletedAcct = makeAccount("dry")
+        let depletedQuota = makeQuota(
+            alias: "dry",
+            weeklyFraction: 0.003,
+            weeklyReset: "2026-12-28T05:10:00Z",
+            weeklyDesc: "used",
+            fiveHourFraction: 0.003,
+            fiveHourDesc: "used",
+            claudeFraction: 1.0
+        )
+        #expect(switchMenuLabel(for: depletedAcct, quota: depletedQuota, now: now) == "dry · G 0% ↻2d 5h · C 100%")
+
+        let pastResetAcct = makeAccount("due")
+        let pastResetQuota = makeQuota(
+            alias: "due",
+            weeklyFraction: 0.50,
+            weeklyReset: "2026-12-25T23:00:00Z",
+            weeklyDesc: "used",
+            claudeFraction: 1.0
+        )
+        #expect(switchMenuLabel(for: pastResetAcct, quota: pastResetQuota, now: now) == "due · G 50% ↻now · C 100%")
+
+        let errAcct = makeAccount("broken")
+        let errQuota = makeQuota(alias: "broken", ok: false, needsLogin: true, error: "Please sign in")
+        #expect(switchMenuLabel(for: errAcct, quota: errQuota, now: now) == "broken (broken@example.com)")
+        #expect(switchMenuLabel(for: errAcct, quota: nil, now: now) == "broken (broken@example.com)")
+    }
 }

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import contextlib
+import datetime as dt
 import importlib.machinery
 import importlib.util
 import io
@@ -661,6 +662,193 @@ print(json.dumps(payload))
             self.assertEqual(self.mod.main(), 0)
         filtered = json.loads(buf_filt.getvalue())["accounts"]
         self.assertEqual([a["alias"] for a in filtered], ["acctready"])
+
+    def _make_quota_entry(
+        self,
+        alias: str,
+        *,
+        ok: bool = True,
+        stale: bool = False,
+        needs_login: bool = False,
+        error: str | None = None,
+        gem_weekly_rf: float | None = 0.5,
+        gem_weekly_reset: str | None = "2026-12-28T00:00:00Z",
+        gem_weekly_desc: str = "You have used some of your weekly limit.",
+        include_gem_weekly: bool = True,
+        gem_5h_rf: float | None = 1.0,
+        gem_5h_desc: str = "",
+        claude_rf: float | None = 1.0,
+    ) -> dict:
+        gem_buckets = []
+        if include_gem_weekly:
+            b = {
+                "id": "gemini-weekly",
+                "name": "Weekly Limit Remaining",
+                "window": "weekly",
+                "remaining_fraction": gem_weekly_rf,
+                "reset_time": gem_weekly_reset,
+                "disabled": False,
+                "description": gem_weekly_desc,
+            }
+            b["ready"] = self.mod._is_bucket_ready(b)
+            gem_buckets.append(b)
+        b5 = {
+            "id": "gemini-5h",
+            "name": "Five Hour Limit Remaining",
+            "window": "5h",
+            "remaining_fraction": gem_5h_rf,
+            "reset_time": "2026-12-27T05:00:00Z",
+            "disabled": False,
+            "description": gem_5h_desc,
+        }
+        b5["ready"] = self.mod._is_bucket_ready(b5)
+        gem_buckets.append(b5)
+
+        groups = []
+        if ok or stale:
+            groups = [
+                {"name": "Gemini Models", "buckets": gem_buckets},
+                {
+                    "name": "Claude and GPT models",
+                    "buckets": [
+                        {
+                            "id": "3p-weekly",
+                            "name": "Weekly Limit Remaining",
+                            "window": "weekly",
+                            "remaining_fraction": claude_rf,
+                            "reset_time": None,
+                            "disabled": False,
+                            "description": "",
+                            "ready": claude_rf is not None and claude_rf >= 0.9999,
+                        }
+                    ],
+                },
+            ]
+        return {
+            "alias": alias,
+            "email": f"{alias}@example.com",
+            "ok": ok,
+            "source": "saved",
+            "fetched_at": "2026-12-26T00:00:00+00:00",
+            "from_cache": True,
+            "stale": stale,
+            "error": error,
+            "needs_login": needs_login,
+            "token_rotated": False,
+            "rt_hash": f"hash-{alias}",
+            "groups": groups,
+        }
+
+    def test_quota_sort_cd_four_tiers_and_edge_cases(self) -> None:
+        items = [
+            # Intentionally scrambled across all 4 tiers
+            self._make_quota_entry("t4_no_weekly", include_gem_weekly=False),
+            self._make_quota_entry("t3_zero_same_b", gem_weekly_rf=0.0, gem_weekly_reset="2026-12-29T00:00:00Z"),
+            self._make_quota_entry("t2_ready_z", gem_weekly_rf=1.0, gem_weekly_reset=None, gem_weekly_desc=""),
+            self._make_quota_entry("t1_same_low_b", gem_weekly_rf=0.40, gem_weekly_reset="2026-12-28T00:00:00Z"),
+            self._make_quota_entry("t4_err", ok=False, error="timed out"),
+            self._make_quota_entry("t3_tiny_soon", gem_weekly_rf=0.003, gem_weekly_reset="2026-12-27T00:00:00Z"),
+            self._make_quota_entry("t1_full_active", gem_weekly_rf=1.0, gem_weekly_reset="2026-12-28T12:00:00.123456789Z", gem_weekly_desc="You have used some of your weekly limit."),
+            self._make_quota_entry("t4_login", ok=False, needs_login=True, error="Please sign in"),
+            self._make_quota_entry("t1_same_high", gem_weekly_rf=0.80, gem_weekly_reset="2026-12-28T00:00:00Z"),
+            self._make_quota_entry("t2_ready_a", gem_weekly_rf=1.0, gem_weekly_reset="2026-12-26T00:00:00Z", gem_weekly_desc=""),
+            self._make_quota_entry("t1_early_low", gem_weekly_rf=0.20, gem_weekly_reset="2026-12-27T01:00:00Z"),
+            self._make_quota_entry("t3_zero_same_a", gem_weekly_rf=0.0, gem_weekly_reset="2026-12-29T00:00:00Z"),
+            self._make_quota_entry("t1_half_pct", gem_weekly_rf=0.005, gem_weekly_reset="2026-12-28T06:00:00.5Z"),
+            self._make_quota_entry("t4_no_reset", gem_weekly_rf=0.50, gem_weekly_reset=None, gem_weekly_desc="used"),
+            self._make_quota_entry("t1_same_low_a", gem_weekly_rf=0.40, gem_weekly_reset="2026-12-28T00:00:00Z"),
+            self._make_quota_entry("t1_stale", ok=False, stale=True, gem_weekly_rf=0.60, gem_weekly_reset="2026-12-29T00:00:00Z"),
+            self._make_quota_entry("t3_zero_mid", gem_weekly_rf=0.0, gem_weekly_reset="2026-12-28T00:00:00Z"),
+        ]
+
+        ordered = [a["alias"] for a in self.mod._sort_quota_accounts(items, sort_mode="cd")]
+        self.assertEqual(
+            ordered,
+            [
+                # Tier 1: >= 1% displayed & active CD (earliest reset, then higher rf, then alias)
+                "t1_early_low",
+                "t1_same_high",
+                "t1_same_low_a",
+                "t1_same_low_b",
+                "t1_half_pct",
+                "t1_full_active",
+                "t1_stale",
+                # Tier 2: Ready (100% untouched), alias order (ignores early fake sliding reset)
+                "t2_ready_a",
+                "t2_ready_z",
+                # Tier 3: Depleted (0% displayed, including 0.003) & active CD (earliest reset, then alias)
+                "t3_tiny_soon",
+                "t3_zero_mid",
+                "t3_zero_same_a",
+                "t3_zero_same_b",
+                # Tier 4: Missing/error/needs_login/non-ready without reset, alias order
+                "t4_err",
+                "t4_login",
+                "t4_no_reset",
+                "t4_no_weekly",
+            ],
+        )
+
+    def test_quota_cli_sort_flags_and_modes(self) -> None:
+        now_iso = dt.datetime.now(dt.timezone.utc).isoformat()
+        specs = [
+            ("z_ready", 1.0, "2026-12-26T00:00:00Z", "", 1.0, "", 0.20),
+            ("a_tiny", 0.003, "2026-12-27T01:00:00Z", "used", 0.003, "used", 0.90),
+            ("m_soon", 0.30, "2026-12-27T05:00:00Z", "used", 0.80, "used", 0.50),
+            ("b_later", 0.85, "2026-12-30T05:00:00Z", "used", 0.85, "used", 0.10),
+        ]
+        cache_accounts = {}
+        for alias, w_rf, w_reset, w_desc, h_rf, h_desc, c_rf in specs:
+            rt = f"rt-{alias}"
+            self._seed_quota_account(alias, f"{alias}@example.com", rt)
+            obj = {"auth_method": "consumer", "id_token_email": f"{alias}@example.com", "token": {"refresh_token": rt}}
+            entry = self._make_quota_entry(
+                alias,
+                gem_weekly_rf=w_rf,
+                gem_weekly_reset=w_reset,
+                gem_weekly_desc=w_desc,
+                gem_5h_rf=h_rf,
+                gem_5h_desc=h_desc,
+                claude_rf=c_rf,
+            )
+            entry["fetched_at"] = now_iso
+            entry["rt_hash"] = self.mod.token_hash(obj)
+            cache_accounts[alias] = entry
+        self.mod._save_quota_cache({"accounts": cache_accounts})
+
+        def run_sort(extra_args: list[str]) -> list[str]:
+            buf = io.StringIO()
+            with mock.patch.object(self.mod, "read_active_credential", return_value=None), \
+                 mock.patch.object(sys, "argv", ["agy-acct", "quota", "--json", *extra_args]), \
+                 contextlib.redirect_stdout(buf):
+                rc = self.mod.main()
+            self.assertEqual(rc, 0)
+            return [a["alias"] for a in json.loads(buf.getvalue())["accounts"]]
+
+        self.assertEqual(run_sort([]), ["a_tiny", "b_later", "m_soon", "z_ready"])
+        self.assertEqual(run_sort(["--sort", "name"]), ["a_tiny", "b_later", "m_soon", "z_ready"])
+        self.assertEqual(run_sort(["--sort", "cd"]), ["m_soon", "b_later", "z_ready", "a_tiny"])
+        self.assertEqual(run_sort(["--sort", "ready"]), ["z_ready", "b_later", "m_soon", "a_tiny"])
+        self.assertEqual(run_sort(["--sort", "gemini"]), ["z_ready", "b_later", "m_soon", "a_tiny"])
+        self.assertEqual(run_sort(["--sort", "claude"]), ["a_tiny", "m_soon", "z_ready", "b_later"])
+        self.assertEqual(run_sort(["--ready-only", "--sort", "cd"]), ["z_ready"])
+
+        # Verify text output renders 0.003 as 0% and follows --sort cd order
+        buf_txt = io.StringIO()
+        with mock.patch.object(self.mod, "read_active_credential", return_value=None), \
+             mock.patch.object(sys, "argv", ["agy-acct", "quota", "--sort", "cd"]), \
+             contextlib.redirect_stdout(buf_txt):
+            self.assertEqual(self.mod.main(), 0)
+        lines = [ln for ln in buf_txt.getvalue().splitlines() if ln.strip()]
+        self.assertEqual([ln.split()[0] for ln in lines], ["m_soon", "b_later", "z_ready", "a_tiny"])
+        self.assertIn("W 0%", lines[-1])
+
+        # Verify invalid --sort is rejected by argparse
+        with mock.patch.object(sys, "argv", ["agy-acct", "quota", "--sort", "bogus"]), \
+             contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(SystemExit) as ctx:
+                self.mod.main()
+            self.assertEqual(ctx.exception.code, 2)
 
 
 if __name__ == "__main__":

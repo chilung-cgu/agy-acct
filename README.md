@@ -175,11 +175,18 @@ Check remaining weekly and 5-hour quotas plus reset countdowns across all saved 
 ```sh
 agy-acct quota              # uses 10-minute cache (~/.cache/agy-acct/quota.json)
 agy-acct quota --refresh    # bypass cache and query all saved accounts
+agy-acct quota --sort cd    # sort by Gemini weekly reset soonest (name, cd, ready, gemini, claude)
 agy-acct quota --ready-only # show only accounts with untouched 100% (Ready) buckets
 agy-acct quota --json       # structured JSON output
 ```
 
-In the macOS menu bar app, open the **Accounts** tab to view color-coded progress bars, live reset countdowns, and a **Ready** badge on untouched `100%` buckets whose rolling cooldown has not started yet (suppressing misleading sliding reset timestamps). Use the toolbar to toggle the **Ready** filter or sort by **Name**, **Gemini Ready**, **Most Gemini left**, or **Most Claude left**. Compact quota percentages also appear in the **Hosts** tab `Switch` menu.
+In the macOS menu bar app, open the **Accounts** tab to view color-coded progress bars, live reset countdowns, and a **Ready** badge on untouched `100%` buckets whose rolling cooldown has not started yet (suppressing misleading sliding reset timestamps). Use the toolbar to toggle the **Ready** filter or sort by **Name**, **Gemini CD Soonest**, **Gemini Ready**, **Most Gemini left**, or **Most Claude left**. Your selected sort mode is persisted in `UserDefaults` across app launches and also orders the **Hosts** tab `Switch` menu (without applying the `Ready` hide filter, so all accounts remain selectable), where each menu item shows compact quota percentages plus the Gemini weekly reset countdown (e.g., `alias · G 83% ↻4d 11h · C 100%`).
+
+**Gemini CD Soonest** (`agy-acct quota --sort cd`) orders accounts by Gemini weekly (`W`) reset time in 4 tiers:
+1. Active countdown with `>= 1%` displayed quota remaining — earliest `reset_time` first (tie-break: higher remaining fraction, then alias name).
+2. Untouched `Ready` (`100%`, cooldown not started yet) — alias name order.
+3. Depleted (`0%` displayed) and actively counting down — earliest `reset_time` first (soonest to recover first).
+4. Missing quota data, errors, or accounts needing re-login — alias name order.
 
 ### How It Works & Terms of Service Compliance
 

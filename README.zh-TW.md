@@ -175,11 +175,18 @@ agy-acct set local=work --default personal
 ```zsh
 agy-acct quota              # 預設使用 10 分鐘快取（~/.cache/agy-acct/quota.json）
 agy-acct quota --refresh    # 忽略快取，重新向官方查詢全部帳號
+agy-acct quota --sort cd    # 依 Gemini 每週冷卻最快重置排序（可選：name, cd, ready, gemini, claude）
 agy-acct quota --ready-only # 只列出尚有 untouched 100%（Ready 待起算）額度的帳號
 agy-acct quota --json       # 輸出結構化 JSON
 ```
 
-在 macOS 選單列 App 的 **Accounts** 分頁中，可直接看到各組模型（Gemini 與 Claude/GPT）的色彩進度條與即時倒數時間；對於剛重置回到 `100%`、尚未送出第一筆請求起算冷卻的區間，會自動標示為 **`Ready`**（並略過尚未真正開始的假性滑動倒數）。工具列支援一鍵切換 **Ready** 篩選與依 **Name**、**Gemini Ready**、**Most Gemini left**、**Most Claude left** 排序；**Hosts** 分頁的 `Switch` 選單也會一併顯示精簡額度。
+在 macOS 選單列 App 的 **Accounts** 分頁中，可直接看到各組模型（Gemini 與 Claude/GPT）的色彩進度條與即時倒數時間；對於剛重置回到 `100%`、尚未送出第一筆請求起算冷卻的區間，會自動標示為 **`Ready`**（並略過尚未真正開始的假性滑動倒數）。工具列支援一鍵切換 **Ready** 篩選與依 **Name**、**Gemini CD Soonest**、**Gemini Ready**、**Most Gemini left**、**Most Claude left** 排序；所選排序模式會保存在 `UserDefaults`（重開 App 後記住上次選擇），並同步套用於 **Hosts** 分頁的 `Switch` 選單（不套用 `Ready` 隱藏篩選，保留所有帳號可切換），選單項目同時顯示精簡額度與 Gemini 每週重置倒數（例如 `alias · G 83% ↻4d 11h · C 100%`）。
+
+**Gemini CD Soonest**（CLI `agy-acct quota --sort cd`）依 Gemini 每週（`W`）重置時間分四層排序：
+1. 顯示餘額 `>= 1%` 且倒數中 — 最早重置者優先（同時間依剩餘比例高者、再依別名排序）。
+2. 尚未起算冷卻的 `Ready`（`100%`）— 依別名排序。
+3. 顯示餘額 `0%` 且倒數中 — 最早重置恢復者優先。
+4. 無額度資料、查詢錯誤或需重新登入 — 依別名排序。
 
 ### 運作方式與合規性說明
 

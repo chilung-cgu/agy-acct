@@ -10,15 +10,6 @@ enum MainTab: String, CaseIterable, Identifiable {
     var id: String { rawValue }
 }
 
-enum AccountSortMode: String, CaseIterable, Identifiable {
-    case name = "Name"
-    case geminiReady = "Gemini Ready"
-    case gemini = "Most Gemini left"
-    case claude = "Most Claude left"
-
-    var id: String { rawValue }
-}
-
 struct VisualEffectBackground: NSViewRepresentable {
     var material: NSVisualEffectView.Material = .popover
     var blendingMode: NSVisualEffectView.BlendingMode = .behindWindow
@@ -47,7 +38,6 @@ final class PopoverFormModel {
     var confirmDeleteAlias: String? = nil
     var newHostName: String = ""
     var newHostSshTarget: String = ""
-    var accountSort: AccountSortMode = .name
     var showAddAccount: Bool = false
     var readyOnlyFilter: Bool = false
 }
@@ -94,8 +84,8 @@ struct PopoverRootView: View {
             RoundedRectangle(cornerRadius: 14, style: .continuous)
                 .strokeBorder(Color.primary.opacity(0.14), lineWidth: 1)
         )
-        .onChange(of: state.accounts) { _, newValue in
-            if form.bulkAlias.isEmpty, let first = newValue.first {
+        .onChange(of: state.accounts) { _, _ in
+            if form.bulkAlias.isEmpty, let first = switchMenuAccounts.first {
                 form.bulkAlias = first.alias
             }
         }
@@ -219,7 +209,7 @@ struct PopoverRootView: View {
                         .foregroundStyle(.secondary)
 
                     Picker("", selection: $form.bulkAlias) {
-                        ForEach(state.accounts) { acct in
+                        ForEach(switchMenuAccounts) { acct in
                             Text(acct.alias).tag(acct.alias)
                         }
                     }
@@ -227,7 +217,7 @@ struct PopoverRootView: View {
                     .frame(maxWidth: .infinity)
 
                     Button("Apply") {
-                        let target = form.bulkAlias.isEmpty ? (state.accounts.first?.alias ?? "") : form.bulkAlias
+                        let target = form.bulkAlias.isEmpty ? (switchMenuAccounts.first?.alias ?? "") : form.bulkAlias
                         guard !target.isEmpty else { return }
                         Task { await state.switchAllHosts(to: target) }
                     }
@@ -289,25 +279,27 @@ struct PopoverRootView: View {
                 if state.busyTarget == host.host || state.busyTarget == "ALL" {
                     ProgressView().controlSize(.small)
                 } else if !state.accounts.isEmpty {
-                    Menu {
-                        ForEach(state.accounts) { acct in
-                            Button {
-                                Task { await state.switchHost(host.host, to: acct.alias) }
-                            } label: {
-                                let labelText = switchMenuLabel(for: acct)
-                                if host.activeEmail?.lowercased() == acct.email.lowercased() && host.rtHash == acct.rtHash {
-                                    Label(labelText, systemImage: "checkmark")
-                                } else {
-                                    Text(labelText)
+                    TimelineView(.periodic(from: .now, by: 60)) { context in
+                        Menu {
+                            ForEach(switchMenuAccounts) { acct in
+                                Button {
+                                    Task { await state.switchHost(host.host, to: acct.alias) }
+                                } label: {
+                                    let labelText = switchMenuLabel(for: acct, quota: state.quotaByAlias[acct.alias], now: context.date)
+                                    if host.activeEmail?.lowercased() == acct.email.lowercased() && host.rtHash == acct.rtHash {
+                                        Label(labelText, systemImage: "checkmark")
+                                    } else {
+                                        Text(labelText)
+                                    }
                                 }
                             }
+                        } label: {
+                            Text("Switch")
+                                .font(.caption)
                         }
-                    } label: {
-                        Text("Switch")
-                            .font(.caption)
+                        .menuStyle(.borderlessButton)
+                        .fixedSize()
                     }
-                    .menuStyle(.borderlessButton)
-                    .fixedSize()
                 }
             }
 
@@ -388,82 +380,11 @@ struct PopoverRootView: View {
     // MARK: - Accounts Tab
 
     private var sortedAccounts: [AccountItem] {
-        let base: [AccountItem]
-        if form.readyOnlyFilter {
-            base = state.accounts.filter { state.quotaByAlias[$0.alias]?.isGeminiReady == true }
-        } else {
-            base = state.accounts
-        }
-
-        switch form.accountSort {
-        case .name:
-            return base
-        case .geminiReady:
-            return base.sorted { lhs, rhs in
-                let lq = state.quotaByAlias[lhs.alias]
-                let rq = state.quotaByAlias[rhs.alias]
-                let lw = lq?.isGeminiWeeklyReady ?? false
-                let rw = rq?.isGeminiWeeklyReady ?? false
-                if lw != rw { return lw && !rw }
-                let lr = lq?.isGeminiReady ?? false
-                let rr = rq?.isGeminiReady ?? false
-                if lr != rr { return lr && !rr }
-                let lFrac = groupFraction(alias: lhs.alias, keyword: "gemini")
-                let rFrac = groupFraction(alias: rhs.alias, keyword: "gemini")
-                return compareOptionalDescending(lFrac, rFrac, lhsAlias: lhs.alias, rhsAlias: rhs.alias)
-            }
-        case .gemini:
-            return base.sorted { lhs, rhs in
-                let l = groupFraction(alias: lhs.alias, keyword: "gemini")
-                let r = groupFraction(alias: rhs.alias, keyword: "gemini")
-                return compareOptionalDescending(l, r, lhsAlias: lhs.alias, rhsAlias: rhs.alias)
-            }
-        case .claude:
-            return base.sorted { lhs, rhs in
-                let l = groupFraction(alias: lhs.alias, keyword: "claude")
-                let r = groupFraction(alias: rhs.alias, keyword: "claude")
-                return compareOptionalDescending(l, r, lhsAlias: lhs.alias, rhsAlias: rhs.alias)
-            }
-        }
+        state.sortedAccounts(readyOnly: form.readyOnlyFilter)
     }
 
-    private func groupFraction(alias: String, keyword: String) -> Double? {
-        guard let quota = state.quotaByAlias[alias], quota.ok || quota.stale else { return nil }
-        return quota.groups.first { $0.name.lowercased().contains(keyword) }?.effectiveFraction
-    }
-
-    private func compareOptionalDescending(_ l: Double?, _ r: Double?, lhsAlias: String, rhsAlias: String) -> Bool {
-        switch (l, r) {
-        case let (lv?, rv?):
-            if lv != rv { return lv > rv }
-            return lhsAlias.localizedCaseInsensitiveCompare(rhsAlias) == .orderedAscending
-        case (_?, nil):
-            return true
-        case (nil, _?):
-            return false
-        case (nil, nil):
-            return lhsAlias.localizedCaseInsensitiveCompare(rhsAlias) == .orderedAscending
-        }
-    }
-
-    private func switchMenuLabel(for acct: AccountItem) -> String {
-        guard let quota = state.quotaByAlias[acct.alias], quota.ok || quota.stale, !quota.groups.isEmpty else {
-            return "\(acct.alias) (\(acct.email))"
-        }
-        var parts: [String] = []
-        for g in quota.groups {
-            guard let frac = g.effectiveFraction else { continue }
-            let shortKey = g.shortName.hasPrefix("Gemini") ? "G" : (g.shortName.hasPrefix("Claude") ? "C" : String(g.shortName.prefix(1)))
-            if g.shortName.hasPrefix("Gemini") && g.isFullyReady {
-                parts.append("G 100% (Ready)")
-            } else {
-                parts.append("\(shortKey) \(Int((frac * 100).rounded()))%")
-            }
-        }
-        if parts.isEmpty {
-            return "\(acct.alias) (\(acct.email))"
-        }
-        return "\(acct.alias) · " + parts.joined(separator: " · ")
+    private var switchMenuAccounts: [AccountItem] {
+        state.sortedAccounts(readyOnly: false)
     }
 
     private func quotaColor(for fraction: Double) -> Color {
@@ -505,7 +426,10 @@ struct PopoverRootView: View {
             .background(cardBackground)
 
             if !state.accounts.isEmpty {
-                let geminiReadyCount = state.accounts.filter { state.quotaByAlias[$0.alias]?.isGeminiReady == true }.count
+                let geminiReadyCount = state.accounts.filter { acct in
+                    guard let q = state.quotaByAlias[acct.alias], q.hasUsableQuota else { return false }
+                    return q.isGeminiReady
+                }.count
                 HStack(spacing: 8) {
                     Text("Quota")
                         .font(.caption.weight(.semibold))
@@ -541,17 +465,17 @@ struct PopoverRootView: View {
                     Menu {
                         ForEach(AccountSortMode.allCases) { mode in
                             Button {
-                                form.accountSort = mode
+                                state.accountSort = mode
                             } label: {
-                                if form.accountSort == mode {
-                                    Label(mode.rawValue, systemImage: "checkmark")
+                                if state.accountSort == mode {
+                                    Label(mode.displayName, systemImage: "checkmark")
                                 } else {
-                                    Text(mode.rawValue)
+                                    Text(mode.displayName)
                                 }
                             }
                         }
                     } label: {
-                        Label(form.accountSort.rawValue, systemImage: "arrow.up.arrow.down")
+                        Label(state.accountSort.displayName, systemImage: "arrow.up.arrow.down")
                             .font(.caption2)
                     }
                     .menuStyle(.borderlessButton)

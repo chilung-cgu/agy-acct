@@ -339,12 +339,19 @@ public struct QuotaBucket: Sendable, Codable, Equatable, Identifiable {
         return plain.date(from: resetTime)
     }
 
+    public var displayedPercent: Int? {
+        guard let rf = remainingFraction, rf.isFinite else { return nil }
+        let clamped = min(max(rf, 0), 1)
+        return Int((clamped * 100).rounded())
+    }
+
     public var isReady: Bool {
         guard !disabled, let rf = remainingFraction, rf >= 0.9999 else {
             return false
         }
         let descEmpty = description?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true
-        return descEmpty || resetTime == nil
+        let resetEmpty = resetTime?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true
+        return descEmpty || resetEmpty
     }
 }
 
@@ -381,8 +388,12 @@ public struct QuotaGroup: Sendable, Codable, Equatable, Identifiable {
     }
 
     public var effectiveFraction: Double? {
-        let fractions = buckets.filter { !$0.disabled }.compactMap(\.remainingFraction)
+        let fractions = buckets.filter { !$0.disabled }.compactMap(\.remainingFraction).filter(\.isFinite)
         return fractions.min()
+    }
+
+    public var weeklyBucket: QuotaBucket? {
+        buckets.first { !$0.disabled && $0.window.lowercased() == "weekly" }
     }
 
     public var hasReadyBucket: Bool {
@@ -464,8 +475,16 @@ public struct AccountQuota: Sendable, Codable, Equatable, Identifiable {
         groups = try c.decodeIfPresent([QuotaGroup].self, forKey: .groups) ?? []
     }
 
+    public var hasUsableQuota: Bool {
+        ok || stale
+    }
+
     public var geminiGroup: QuotaGroup? {
         groups.first { $0.name.lowercased().contains("gemini") }
+    }
+
+    public var geminiWeeklyBucket: QuotaBucket? {
+        geminiGroup?.weeklyBucket
     }
 
     public var isGeminiReady: Bool {
@@ -473,7 +492,7 @@ public struct AccountQuota: Sendable, Codable, Equatable, Identifiable {
     }
 
     public var isGeminiWeeklyReady: Bool {
-        geminiGroup?.buckets.contains { $0.window == "weekly" && $0.isReady } ?? false
+        geminiGroup?.buckets.contains { $0.window.lowercased() == "weekly" && $0.isReady } ?? false
     }
 }
 

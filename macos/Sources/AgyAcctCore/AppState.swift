@@ -22,6 +22,13 @@ public final class AppState {
     public var quotaLoading: Bool = false
     public var quotaUpdated: Date? = nil
     public var latestRelease: ReleaseInfo? = nil
+    public var accountSort: AccountSortMode {
+        didSet {
+            if oldValue != accountSort {
+                accountSort.save(to: userDefaults)
+            }
+        }
+    }
 
     public var updateAvailable: Bool {
         guard let latestRelease else { return false }
@@ -32,14 +39,25 @@ public final class AppState {
     public let isInsideAgentSession: Bool
 
     private let runner: CLIRunner?
+    private let userDefaults: UserDefaults
 
-    public init(cliPath: String? = CLIRunner.discoverCLIPath(), environmentOverrides: [String: String] = [:]) {
+    public init(
+        cliPath: String? = CLIRunner.discoverCLIPath(),
+        environmentOverrides: [String: String] = [:],
+        userDefaults: UserDefaults = .standard
+    ) {
         self.cliPath = cliPath
         self.runner = cliPath.map { CLIRunner(cliPath: $0, environmentOverrides: environmentOverrides) }
+        self.userDefaults = userDefaults
+        self.accountSort = AccountSortMode.load(from: userDefaults)
         self.isInsideAgentSession = ProcessInfo.processInfo.environment["ANTIGRAVITY_AGENT"] == "1"
         let rawVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String
         let trimmed = rawVersion?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         self.appVersion = trimmed.isEmpty ? "dev" : trimmed
+    }
+
+    public func sortedAccounts(readyOnly: Bool = false) -> [AccountItem] {
+        sortAccounts(accounts, quotaByAlias: quotaByAlias, mode: accountSort, readyOnly: readyOnly)
     }
 
     public func clearBanner() {
@@ -278,7 +296,7 @@ public final class AppState {
 
     public func checkForUpdates(manual: Bool) async {
         let lastCheckKey = "lastUpdateCheck"
-        if !manual, let last = UserDefaults.standard.object(forKey: lastCheckKey) as? Date {
+        if !manual, let last = userDefaults.object(forKey: lastCheckKey) as? Date {
             if Date().timeIntervalSince(last) < 24 * 60 * 60 {
                 return
             }
@@ -286,7 +304,7 @@ public final class AppState {
         do {
             let info = try await UpdateChecker.fetchLatest()
             latestRelease = info
-            UserDefaults.standard.set(Date(), forKey: lastCheckKey)
+            userDefaults.set(Date(), forKey: lastCheckKey)
             if manual {
                 if UpdateChecker.isNewer(info.tag, than: appVersion) {
                     bannerMessage = "Update available: \(info.tag)"

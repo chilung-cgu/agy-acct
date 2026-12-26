@@ -25,6 +25,7 @@ import datetime as dt
 import fcntl
 import hashlib
 import json
+import math
 import os
 import platform
 import re
@@ -42,7 +43,7 @@ from pathlib import Path
 from typing import Any
 from xml.sax.saxutils import escape as xml_escape
 
-__version__ = "0.2.1"
+__version__ = "0.2.2"
 
 ACCOUNTS_DIR = Path.home() / ".gemini" / "antigravity-cli" / "accounts"
 META_FILE = ACCOUNTS_DIR / ".meta.json"
@@ -947,12 +948,21 @@ def resolve_exact_account(query: str) -> tuple[str, dict[str, Any], dict[str, An
     raise KeyError(f"No exact match for {query!r} (enter full alias or email to remove).")
 
 
+_ISO_FRAC_RE = re.compile(r"(\.\d+)(?=[+-]\d{2}:\d{2}$|$)")
+
+
 def _parse_iso_dt(raw: Any) -> dt.datetime | None:
     if not isinstance(raw, str) or not raw.strip():
         return None
     s = raw.strip()
-    if s.endswith("Z"):
+    if s.endswith(("Z", "z")):
         s = s[:-1] + "+00:00"
+
+    def _norm_frac(match: re.Match[str]) -> str:
+        digits = match.group(1)[1:]
+        return "." + digits[:6].ljust(6, "0")
+
+    s = _ISO_FRAC_RE.sub(_norm_frac, s, count=1)
     try:
         parsed = dt.datetime.fromisoformat(s)
         if parsed.tzinfo is None:
@@ -2338,6 +2348,123 @@ def _is_bucket_ready(bucket: dict[str, Any]) -> bool:
     return (not desc) or (not bucket.get("reset_time"))
 
 
+def _displayed_percent(rf: float) -> int:
+    clamped = min(max(float(rf), 0.0), 1.0)
+    return int(math.floor(clamped * 100.0 + 0.5))
+
+
+def _quota_group_by_keyword(item: dict[str, Any], keyword: str) -> dict[str, Any] | None:
+    if not (item.get("ok") or item.get("stale")):
+        return None
+    for g in item.get("groups") or []:
+        if keyword in str(g.get("name", "")).lower():
+            return g
+    return None
+
+
+def _gemini_weekly_bucket(item: dict[str, Any]) -> dict[str, Any] | None:
+    group = _quota_group_by_keyword(item, "gemini")
+    if group is None:
+        return None
+    for b in group.get("buckets") or []:
+        if not b.get("disabled") and str(b.get("window", "")).lower() == "weekly":
+            return b
+    return None
+
+
+def _quota_group_effective_fraction(item: dict[str, Any], keyword: str) -> float | None:
+    group = _quota_group_by_keyword(item, keyword)
+    if group is None:
+        return None
+    fracs: list[float] = []
+    for b in group.get("buckets") or []:
+        if b.get("disabled"):
+            continue
+        rf = b.get("remaining_fraction")
+        if rf is None:
+            continue
+        try:
+            val = float(rf)
+        except (TypeError, ValueError):
+            continue
+        if not (math.isnan(val) or math.isinf(val)):
+            fracs.append(val)
+    return min(fracs) if fracs else None
+
+
+def _is_gemini_ready(item: dict[str, Any]) -> bool:
+    group = _quota_group_by_keyword(item, "gemini")
+    if group is None:
+        return False
+    return any(_is_bucket_ready(b) for b in group.get("buckets") or [])
+
+
+def _is_gemini_weekly_ready(item: dict[str, Any]) -> bool:
+    weekly = _gemini_weekly_bucket(item)
+    return weekly is not None and _is_bucket_ready(weekly)
+
+
+def _gemini_cd_sort_key(item: dict[str, Any]) -> tuple[int, float, float, str, str]:
+    alias = str(item.get("alias", ""))
+    alias_lower = alias.lower()
+    if not (item.get("ok") or item.get("stale")):
+        return (4, 0.0, 0.0, alias_lower, alias)
+    weekly = _gemini_weekly_bucket(item)
+    if weekly is None:
+        return (4, 0.0, 0.0, alias_lower, alias)
+    rf_raw = weekly.get("remaining_fraction")
+    if rf_raw is None:
+        return (4, 0.0, 0.0, alias_lower, alias)
+    try:
+        rf = float(rf_raw)
+    except (TypeError, ValueError):
+        return (4, 0.0, 0.0, alias_lower, alias)
+    if math.isnan(rf) or math.isinf(rf):
+        return (4, 0.0, 0.0, alias_lower, alias)
+    if _is_bucket_ready(weekly):
+        return (2, 0.0, 0.0, alias_lower, alias)
+    reset_dt = _parse_iso_dt(weekly.get("reset_time"))
+    if reset_dt is None:
+        return (4, 0.0, 0.0, alias_lower, alias)
+    pct = _displayed_percent(rf)
+    ts = reset_dt.timestamp()
+    if pct >= 1:
+        return (1, ts, -rf, alias_lower, alias)
+    return (3, ts, 0.0, alias_lower, alias)
+
+
+def _sort_quota_accounts(accounts: list[dict[str, Any]], sort_mode: str = "name") -> list[dict[str, Any]]:
+    if sort_mode == "name":
+        return sorted(accounts, key=lambda it: (str(it.get("alias", "")).lower(), str(it.get("alias", ""))))
+    if sort_mode == "cd":
+        return sorted(accounts, key=_gemini_cd_sort_key)
+    if sort_mode == "ready":
+        def _ready_key(it: dict[str, Any]) -> tuple[int, int, int, float, str, str]:
+            alias = str(it.get("alias", ""))
+            frac = _quota_group_effective_fraction(it, "gemini")
+            return (
+                0 if _is_gemini_weekly_ready(it) else 1,
+                0 if _is_gemini_ready(it) else 1,
+                0 if frac is not None else 1,
+                -(frac if frac is not None else 0.0),
+                alias.lower(),
+                alias,
+            )
+        return sorted(accounts, key=_ready_key)
+    if sort_mode in ("gemini", "claude"):
+        def _frac_key(it: dict[str, Any]) -> tuple[int, float, str, str]:
+            alias = str(it.get("alias", ""))
+            frac = _quota_group_effective_fraction(it, sort_mode)
+            return (
+                0 if frac is not None else 1,
+                -(frac if frac is not None else 0.0),
+                alias.lower(),
+                alias,
+            )
+        return sorted(accounts, key=_frac_key)
+    raise ValueError(f"Unsupported sort mode: {sort_mode!r}")
+
+
 def _format_quota_group_summary(group: dict[str, Any], now: dt.datetime) -> str:
     label = _short_quota_group_name(str(group.get("name", "")))
     buckets = group.get("buckets") or []
@@ -2352,7 +2479,7 @@ def _format_quota_group_summary(group: dict[str, Any], now: dt.datetime) -> str:
             parts.append(f"{wtag} 100% (Ready)")
             continue
         rf = b.get("remaining_fraction")
-        pct = f"{int(round(float(rf) * 100))}%" if rf is not None else "-"
+        pct = f"{_displayed_percent(float(rf))}%" if rf is not None else "-"
         cd = _format_quota_countdown(b.get("reset_time"), now=now)
         parts.append(f"{wtag} {pct}" + (f" ↻{cd}" if cd else ""))
     return f"{label} " + " | ".join(parts) if parts else label
@@ -2480,6 +2607,8 @@ def cmd_quota(args: argparse.Namespace) -> int:
             if (item.get("ok") or item.get("stale"))
             and any(_is_bucket_ready(b) for g in item.get("groups", []) for b in g.get("buckets", []))
         ]
+    sort_mode = str(getattr(args, "sort", "name") or "name")
+    ordered_accounts = _sort_quota_accounts(ordered_accounts, sort_mode=sort_mode)
 
     report = {
         "version": __version__,
@@ -2642,6 +2771,12 @@ def build_parser() -> argparse.ArgumentParser:
     sp_quota.add_argument("--json", action="store_true", help="Output JSON")
     sp_quota.add_argument("--refresh", action="store_true", help="Bypass quota cache and query all accounts fresh")
     sp_quota.add_argument("--ready-only", action="store_true", help="Show only accounts with at least one Ready (untouched full) bucket")
+    sp_quota.add_argument(
+        "--sort",
+        choices=("name", "cd", "ready", "gemini", "claude"),
+        default="name",
+        help="Sort accounts by: name (default), cd (Gemini weekly reset soonest), ready (Gemini Ready first), gemini (most Gemini left), claude (most Claude left)",
+    )
     sp_quota.add_argument("--max-age", type=int, default=600, help="Cache TTL in seconds (default: 600)")
     sp_quota.add_argument("--jobs", type=int, default=4, help="Max concurrent quota queries (default: 4)")
     sp_quota.add_argument("--timeout", type=int, default=30, help="Per-account query timeout in seconds (default: 30)")
