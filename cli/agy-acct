@@ -3665,7 +3665,7 @@ def _is_bucket_ready(
     if bucket.get("disabled"):
         return False
     rf = bucket.get("remaining_fraction")
-    if rf is None:
+    if rf is None or isinstance(rf, bool):
         return False
     try:
         val = float(rf)
@@ -3759,7 +3759,7 @@ def _claude_buckets(item: dict[str, Any]) -> list[dict[str, Any]]:
 
 def _gemini_weekly_bucket(item: dict[str, Any]) -> dict[str, Any] | None:
     for b in _gemini_shared_buckets(item):
-        if not b.get("disabled") and str(b.get("window", "")).lower() == "weekly":
+        if not b.get("disabled") and str(b.get("window") or "").strip().lower() == "weekly":
             return b
     return None
 
@@ -3914,8 +3914,9 @@ def _format_quota_group_summary(
     buckets = group.get("buckets") or []
     parts: list[str] = []
     for b in buckets:
-        win = str(b.get("window", ""))
-        wtag = "W" if win == "weekly" else ("5h" if win == "5h" else win)
+        win_raw = str(b.get("window") or "").strip()
+        win = win_raw.lower()
+        wtag = "W" if win == "weekly" else ("5h" if win == "5h" else win_raw)
         if b.get("disabled"):
             parts.append(f"{wtag} —")
             continue

@@ -1041,7 +1041,9 @@ struct PopoverRootView: View {
 
     @ViewBuilder
     private func bucketBadge(_ bucket: QuotaBucket, fetchedAt: Date?, now: Date) -> some View {
-        let winLabel = bucket.window == "weekly" ? "W" : (bucket.window == "5h" ? "5h" : bucket.window)
+        let trimmedWin = bucket.window.trimmingCharacters(in: .whitespacesAndNewlines)
+        let normWin = trimmedWin.lowercased()
+        let winLabel = normWin == "weekly" ? "W" : (normWin == "5h" ? "5h" : trimmedWin)
         if bucket.disabled {
             Text("\(winLabel) —")
                 .font(.caption2.monospaced())

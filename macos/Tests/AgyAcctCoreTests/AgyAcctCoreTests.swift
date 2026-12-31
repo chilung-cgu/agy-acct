@@ -1154,9 +1154,23 @@ struct AgyAcctCoreTests {
         #expect(parseISO8601Date("2026-12-28T04:00:00+00:00") == base)
         #expect(parseISO8601Date("2026-12-28T12:00:00+0800") == base)
         #expect(parseISO8601Date("  2026-12-28T12:00:00+0800  ") == base)
+        #expect(parseISO8601Date("2026-12-28T04:00:00") == base)
+        #expect(parseISO8601Date("2026-12-28 04:00:00+00:00") == base)
+        #expect(parseISO8601Date("2026-12-28 04:00:00") == base)
+        #expect(parseISO8601Date("2026-12-28t04:00:00z") == base)
 
         let pyFrac = parseISO8601Date("2026-12-31T09:13:59.123456+00:00")
         #expect(pyFrac != nil)
+        let naiveFrac = parseISO8601Date("2026-12-28T04:00:00.123456")
+        #expect(naiveFrac != nil)
+        if let base, let naiveFrac {
+            #expect(abs(naiveFrac.timeIntervalSince(base) - 0.123) < 0.002)
+        }
+        let spaceFrac = parseISO8601Date("2026-12-28 04:00:00.500+00:00")
+        #expect(spaceFrac != nil)
+        if let base, let spaceFrac {
+            #expect(abs(spaceFrac.timeIntervalSince(base) - 0.5) < 0.002)
+        }
         let nanoZ = parseISO8601Date("2026-12-28T12:00:00.123456789Z")
         #expect(nanoZ != nil)
         let compactFrac = parseISO8601Date("2026-12-28T12:00:00.123+0800")
@@ -1400,5 +1414,249 @@ struct AgyAcctCoreTests {
         // Group summary counts only genuinely Ready accounts
         let summary = computeAccountGroupSummary(accounts: accounts, quotaByAlias: quotas)
         #expect(summary.readyCount == 2)
+    }
+
+    @Test("QuotaBucket.isReady parity on cached flags, padded windows, mixed decoupled-weekly+ready-5h, and CLIRunner legacy cache")
+    func readyParityAndMixedDecoupledIntegration() async throws {
+        let fetchedIso = "2026-12-31T00:00:00"  // naive UTC ISO parity with Python _parse_iso_dt
+        let fetched = try #require(parseISO8601Date(fetchedIso))
+        let now = try #require(parseISO8601Date("2026-12-31T00:00:00Z"))
+
+        // Rule 2 & Rule 3 must hold even if stale/corrupt JSON carries contradictory `ready`
+        let unknownWinNonEmptyDesc = QuotaBucket(
+            id: "custom",
+            name: "Daily",
+            window: "daily",
+            remainingFraction: 1.0,
+            resetTime: "2026-12-31T21:00:00Z",
+            disabled: false,
+            description: "used",
+            ready: true
+        )
+        #expect(unknownWinNonEmptyDesc.isReady(fetchedAt: fetched) == false)
+        #expect(unknownWinNonEmptyDesc.isReady == false)
+
+        let unknownWinEmptyDescStaleFalse = QuotaBucket(
+            id: "custom",
+            name: "Daily",
+            window: "daily",
+            remainingFraction: 1.0,
+            resetTime: "2026-12-31T21:00:00Z",
+            disabled: false,
+            description: "",
+            ready: false
+        )
+        #expect(unknownWinEmptyDescStaleFalse.isReady(fetchedAt: fetched) == true)
+
+        let emptyResetStaleFalse = QuotaBucket(
+            id: "3p-w",
+            name: "Weekly",
+            window: "weekly",
+            remainingFraction: 1.0,
+            resetTime: "   ",
+            disabled: false,
+            description: "used",
+            ready: false
+        )
+        #expect(emptyResetStaleFalse.isReady(fetchedAt: fetched) == true)
+        #expect(emptyResetStaleFalse.isReady == true)
+
+        // When fetchedAt == nil and Rules 1-3 pass, CLI-computed `ready: false` is respected
+        let cliComputedNotReady = QuotaBucket(
+            id: "gemini-weekly",
+            name: "Weekly",
+            window: "weekly",
+            remainingFraction: 1.0,
+            resetTime: "2026-12-31T21:00:00Z",
+            disabled: false,
+            description: "",
+            ready: false
+        )
+        #expect(cliComputedNotReady.isReady == false)
+
+        // Whitespace-padded " Weekly " bucket works across weekly lookup & CD sorting
+        let paddedQuota = AccountQuota(
+            alias: "padded",
+            email: "padded@example.com",
+            ok: true,
+            fetchedAt: fetchedIso,
+            tier: .pro,
+            tierLabel: "Pro",
+            groups: [
+                QuotaGroup(name: "Gemini Models", buckets: [
+                    QuotaBucket(
+                        id: "gemini-weekly",
+                        name: "Weekly",
+                        window: " Weekly ",
+                        pool: "gemini-shared",
+                        remainingFraction: 1.0,
+                        resetTime: "2026-12-31T21:00:00Z",
+                        disabled: false,
+                        description: "",
+                        ready: true
+                    ),
+                    QuotaBucket(
+                        id: "gemini-5h",
+                        name: "5h",
+                        window: " 5H ",
+                        pool: "gemini-shared",
+                        remainingFraction: 1.0,
+                        resetTime: "2026-12-31T05:00:02Z",
+                        disabled: false,
+                        description: "",
+                        ready: true
+                    ),
+                ]),
+                QuotaGroup(name: "Claude and GPT models", buckets: [
+                    QuotaBucket(id: "3p-w", name: "Weekly", window: "weekly", pool: "claude-gpt", remainingFraction: 1.0, resetTime: nil, description: "")
+                ]),
+            ]
+        )
+        #expect(paddedQuota.geminiWeeklyBucket != nil)
+        #expect(paddedQuota.groups[0].weeklyBucket != nil)
+        #expect(paddedQuota.isGeminiWeeklyReady == false)
+        #expect(paddedQuota.isGeminiFullyReady == false)
+        #expect(paddedQuota.isGeminiReady == true)  // 5h is genuinely untouched Ready
+
+        let paddedAcct = makeAccount("padded", tier: .pro)
+        let untouchedAcct = makeAccount("untouched", tier: .pro)
+        let longerAcct = makeAccount("longer_cd", tier: .pro)
+        let untouchedQuota = makeQuota(
+            alias: "untouched",
+            tier: .pro,
+            weeklyFraction: 1.0,
+            weeklyReset: "2027-01-07T00:00:02Z",
+            weeklyDesc: "",
+            fiveHourFraction: 1.0,
+            fiveHourReset: "2026-12-31T05:00:02Z",
+            fiveHourDesc: "",
+            claudeFraction: 1.0,
+            fetchedAt: fetchedIso
+        )
+        let longerQuota = makeQuota(
+            alias: "longer_cd",
+            tier: .pro,
+            weeklyFraction: 0.5,
+            weeklyReset: "2027-01-03T00:00:00Z",
+            weeklyDesc: "used",
+            fiveHourFraction: 1.0,
+            fiveHourReset: "2026-12-31T05:00:02Z",
+            fiveHourDesc: "",
+            claudeFraction: 1.0,
+            fetchedAt: fetchedIso
+        )
+
+        // Mixed decoupled-weekly (+21h) + untouched-5h shows countdown in switchMenuLabel & ranks Tier 1
+        #expect(switchMenuLabel(for: paddedAcct, quota: paddedQuota, now: now) == "padded [Pro] · G 100% ↻21h 0m · C 100%")
+        let qMap: [String: AccountQuota] = [
+            "padded": paddedQuota,
+            "untouched": untouchedQuota,
+            "longer_cd": longerQuota,
+        ]
+        #expect(
+            sortAccounts([untouchedAcct, longerAcct, paddedAcct], quotaByAlias: qMap, mode: .geminiCdSoonest, readyOnly: false, proFirst: true).map(\.alias)
+            == ["padded", "longer_cd", "untouched"]
+        )
+        #expect(
+            sortAccounts([paddedAcct, longerAcct, untouchedAcct], quotaByAlias: qMap, mode: .geminiReady, readyOnly: false, proFirst: true).map(\.alias)
+            == ["untouched", "padded", "longer_cd"]
+        )
+
+        // End-to-end Swift CLIRunner -> real Python CLI reading legacy v0.3.0 quota.json with stale ready:true
+        let fileDir = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+        let repoRoot = fileDir
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+        let cliPath = repoRoot.appendingPathComponent("cli/agy-acct").path
+
+        let tmpRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("agy-acct-decoupled-e2e-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: tmpRoot, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpRoot) }
+
+        let accountsDir = tmpRoot.appendingPathComponent(".gemini/antigravity-cli/accounts")
+        try FileManager.default.createDirectory(at: accountsDir, withIntermediateDirectories: true)
+        let savedCred = """
+        {"auth_method":"consumer","id_token_email":"legacy-decoupled@example.com","token":{"refresh_token":"rt-legacy-decoupled"}}
+        """
+        try Data(savedCred.utf8).write(to: accountsDir.appendingPathComponent("legacy_dec.json"))
+
+        let env = [
+            "HOME": tmpRoot.path,
+            "XDG_CONFIG_HOME": tmpRoot.appendingPathComponent(".config").path,
+            "XDG_CACHE_HOME": tmpRoot.appendingPathComponent(".cache").path,
+        ]
+        let runner = CLIRunner(cliPath: cliPath, environmentOverrides: env)
+        let listed = try await runner.listAccounts()
+        let rtHash = try #require(listed.first?.rtHash)
+
+        let fmt = ISO8601DateFormatter()
+        fmt.formatOptions = [.withInternetDateTime]
+        let nowDate = Date()
+        let fetchedNowIso = fmt.string(from: nowDate)
+        let decoupledWeeklyIso = fmt.string(from: nowDate.addingTimeInterval(21 * 3600))
+        let untouched5hIso = fmt.string(from: nowDate.addingTimeInterval(5 * 3600 + 2))
+
+        let cacheDir = tmpRoot.appendingPathComponent(".cache/agy-acct")
+        try FileManager.default.createDirectory(at: cacheDir, withIntermediateDirectories: true)
+        let legacyCache = """
+        {
+          "accounts": {
+            "legacy_dec": {
+              "alias": "legacy_dec",
+              "email": "legacy-decoupled@example.com",
+              "ok": true,
+              "source": "saved",
+              "fetched_at": "\(fetchedNowIso)",
+              "from_cache": false,
+              "stale": false,
+              "error": null,
+              "needs_login": false,
+              "token_rotated": false,
+              "rt_hash": "\(rtHash)",
+              "groups": [
+                {
+                  "name": "Gemini Models",
+                  "buckets": [
+                    {
+                      "id": "gemini-weekly",
+                      "name": "Weekly Limit Remaining",
+                      "window": "weekly",
+                      "pool": "gemini-shared",
+                      "remaining_fraction": 1.0,
+                      "reset_time": "\(decoupledWeeklyIso)",
+                      "disabled": false,
+                      "description": "",
+                      "ready": true
+                    },
+                    {
+                      "id": "gemini-5h",
+                      "name": "Five Hour Limit Remaining",
+                      "window": "5h",
+                      "pool": "gemini-shared",
+                      "remaining_fraction": 1.0,
+                      "reset_time": "\(untouched5hIso)",
+                      "disabled": false,
+                      "description": "",
+                      "ready": true
+                    }
+                  ]
+                }
+              ]
+            }
+          }
+        }
+        """
+        try Data(legacyCache.utf8).write(to: cacheDir.appendingPathComponent("quota.json"))
+
+        let report = try await runner.quota(refresh: false)
+        let decodedQuota = try #require(report.accounts.first(where: { $0.alias == "legacy_dec" }))
+        #expect(decodedQuota.fromCache == true)
+        #expect(decodedQuota.groups[0].buckets[0].ready == false)
+        #expect(decodedQuota.groups[0].buckets[1].ready == true)
+        #expect(decodedQuota.isGeminiWeeklyReady == false)
+        #expect(decodedQuota.isGeminiFullyReady == false)
+        #expect(decodedQuota.isGeminiReady == true)
     }
 }

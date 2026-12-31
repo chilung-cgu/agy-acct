@@ -695,29 +695,28 @@ public struct QuotaBucket: Sendable, Codable, Equatable, Identifiable {
         guard !disabled, let rf = remainingFraction, rf.isFinite, rf >= 0.9999 else {
             return false
         }
+        let resetTrimmed = resetTime?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if resetTrimmed.isEmpty {
+            return true
+        }
+        let descEmpty = description?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true
+        guard descEmpty else {
+            return false
+        }
         let normalizedWindow = window.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        if let fetchedAt, let fullWindow = Self.fullWindowSeconds[normalizedWindow] {
-            let resetTrimmed = resetTime?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            if resetTrimmed.isEmpty {
-                return true
+        if let fetchedAt {
+            if let fullWindow = Self.fullWindowSeconds[normalizedWindow] {
+                guard let resetDate else {
+                    return false
+                }
+                return resetDate.timeIntervalSince(fetchedAt) >= (fullWindow - Self.readyWindowToleranceSeconds)
             }
-            let descEmpty = description?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true
-            guard descEmpty else {
-                return false
-            }
-            guard let resetDate else {
-                return false
-            }
-            return resetDate.timeIntervalSince(fetchedAt) >= (fullWindow - Self.readyWindowToleranceSeconds)
+            return true
         }
         if let ready {
             return ready
         }
-        let resetEmpty = resetTime?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true
-        if resetEmpty {
-            return true
-        }
-        return description?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true
+        return true
     }
 
     public var isReady: Bool {
@@ -729,6 +728,14 @@ public func parseISO8601Date(_ raw: String?) -> Date? {
     guard let raw else { return nil }
     var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !s.isEmpty else { return nil }
+
+    // Normalize space or lowercase 't' date-time separator (YYYY-MM-DD[ t]HH:MM:SS...) to 'T'
+    if s.count >= 19 {
+        let idx10 = s.index(s.startIndex, offsetBy: 10)
+        if s[idx10] == " " || s[idx10] == "t" {
+            s.replaceSubrange(idx10...idx10, with: "T")
+        }
+    }
 
     if s.hasSuffix("z") {
         s.removeLast()
@@ -746,10 +753,20 @@ public func parseISO8601Date(_ raw: String?) -> Date? {
         }
     }
 
-    let withFrac = ISO8601DateFormatter()
-    withFrac.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-    if let d = withFrac.date(from: s) {
-        return d
+    // Match Python _parse_iso_dt: treat timezone-less ISO-8601 datetimes as UTC
+    if let tIdx = s.firstIndex(of: "T") {
+        let timePart = s[s.index(after: tIdx)...]
+        if !timePart.contains("Z") && !timePart.contains("+") && !timePart.contains("-") {
+            s.append("Z")
+        }
+    }
+
+    if s.contains(".") {
+        let withFrac = ISO8601DateFormatter()
+        withFrac.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        if let d = withFrac.date(from: s) {
+            return d
+        }
     }
     let plain = ISO8601DateFormatter()
     plain.formatOptions = [.withInternetDateTime]
@@ -807,7 +824,7 @@ public struct QuotaGroup: Sendable, Codable, Equatable, Identifiable {
     }
 
     public var weeklyBucket: QuotaBucket? {
-        sharedBuckets.first { !$0.disabled && $0.window.lowercased() == "weekly" }
+        sharedBuckets.first { !$0.disabled && $0.window.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "weekly" }
     }
 
     public func hasReadyBucket(fetchedAt: Date?) -> Bool {
@@ -980,7 +997,7 @@ public struct AccountQuota: Sendable, Codable, Equatable, Identifiable {
     }
 
     public var geminiWeeklyBucket: QuotaBucket? {
-        geminiSharedBuckets.first { !$0.disabled && $0.window.lowercased() == "weekly" }
+        geminiSharedBuckets.first { !$0.disabled && $0.window.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "weekly" }
     }
 
     public var geminiEffectiveFraction: Double? {
@@ -998,7 +1015,9 @@ public struct AccountQuota: Sendable, Codable, Equatable, Identifiable {
 
     public var isGeminiWeeklyReady: Bool {
         let fetched = fetchedDate
-        return geminiSharedBuckets.contains { $0.window.lowercased() == "weekly" && $0.isReady(fetchedAt: fetched) }
+        return geminiSharedBuckets.contains {
+            $0.window.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "weekly" && $0.isReady(fetchedAt: fetched)
+        }
     }
 
     public var isGeminiFullyReady: Bool {

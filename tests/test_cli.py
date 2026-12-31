@@ -2068,6 +2068,107 @@ print(json.dumps(payload))
         self.assertEqual(cached_on_disk["fetched_at"], old_fetched_iso)
         self.assertTrue(cached_on_disk["groups"][0]["buckets"][0]["ready"])
 
+    def test_ready_parity_bool_rf_padded_window_and_mixed_decoupled_weekly_ready_5h(self) -> None:
+        base_dt = dt.datetime(2026, 12, 31, 0, 0, 0, tzinfo=dt.timezone.utc)
+        base_iso = base_dt.isoformat()
+
+        def iso_plus(**kw: int) -> str:
+            return (base_dt + dt.timedelta(**kw)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+        # Boolean remaining_fraction must never be coerced to 1.0 Ready
+        self.assertFalse(self.mod._is_bucket_ready(
+            {"window": "weekly", "remaining_fraction": True, "description": "", "reset_time": None},
+            fetched_at=base_iso,
+        ))
+        self.assertFalse(self.mod._is_bucket_ready(
+            {"window": "weekly", "remaining_fraction": False, "description": "", "reset_time": None},
+            fetched_at=base_iso,
+        ))
+
+        # Whitespace-padded / mixed-case windows stay consistent across weekly lookup, sorting, and formatting
+        padded_item = {
+            "alias": "padded_dec",
+            "ok": True,
+            "stale": False,
+            "fetched_at": base_iso,
+            "groups": [{
+                "name": "Gemini Models",
+                "buckets": [
+                    {
+                        "id": "gemini-weekly",
+                        "window": " Weekly ",
+                        "pool": "gemini-shared",
+                        "remaining_fraction": 1.0,
+                        "reset_time": iso_plus(hours=21),
+                        "disabled": False,
+                        "description": "",
+                    },
+                    {
+                        "id": "gemini-5h",
+                        "window": " 5H ",
+                        "pool": "gemini-shared",
+                        "remaining_fraction": 1.0,
+                        "reset_time": iso_plus(hours=5, seconds=2),
+                        "disabled": False,
+                        "description": "",
+                    },
+                ],
+            }],
+        }
+        weekly_b = self.mod._gemini_weekly_bucket(padded_item)
+        self.assertIsNotNone(weekly_b)
+        self.assertFalse(self.mod._is_gemini_weekly_ready(padded_item))
+        self.assertTrue(self.mod._is_gemini_ready(padded_item))  # 5h bucket is untouched Ready
+        self.assertEqual(self.mod._gemini_cd_sort_key(padded_item, pro_first=False)[0], 1)  # Tier 1 active CD
+        summary_txt = self.mod._format_quota_group_summary(
+            padded_item["groups"][0],
+            base_dt,
+            fetched_at=base_iso,
+        )
+        self.assertIn("W 100% ↻21h0m", summary_txt)
+        self.assertIn("5h 100% (Ready)", summary_txt)
+
+        # Realistic decoupled-reset state: weekly decoupled (100% ↻21h), 5h untouched (100% Ready)
+        mixed = self._make_quota_entry(
+            "mixed_dec",
+            gem_weekly_rf=1.0,
+            gem_weekly_reset=iso_plus(hours=21),
+            gem_weekly_desc="",
+            gem_5h_rf=1.0,
+            gem_5h_reset=iso_plus(hours=5, seconds=2),
+            gem_5h_desc="",
+            fetched_at=base_iso,
+        )
+        untouched = self._make_quota_entry(
+            "untouched_all",
+            gem_weekly_rf=1.0,
+            gem_weekly_reset=iso_plus(days=7, seconds=2),
+            gem_weekly_desc="",
+            gem_5h_rf=1.0,
+            gem_5h_reset=iso_plus(hours=5, seconds=2),
+            gem_5h_desc="",
+            fetched_at=base_iso,
+        )
+        longer = self._make_quota_entry(
+            "longer_cd",
+            gem_weekly_rf=0.5,
+            gem_weekly_reset=iso_plus(days=3),
+            gem_weekly_desc="used",
+            gem_5h_rf=1.0,
+            gem_5h_reset=iso_plus(hours=5, seconds=2),
+            gem_5h_desc="",
+            fetched_at=base_iso,
+        )
+        self.assertEqual(
+            [a["alias"] for a in self.mod._sort_quota_accounts([untouched, longer, mixed], sort_mode="cd")],
+            ["mixed_dec", "longer_cd", "untouched_all"],
+        )
+        # Under --sort ready, genuinely weekly-ready untouched beats mixed (weekly decoupled, 5h ready)
+        self.assertEqual(
+            [a["alias"] for a in self.mod._sort_quota_accounts([mixed, longer, untouched], sort_mode="ready")],
+            ["untouched_all", "mixed_dec", "longer_cd"],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
