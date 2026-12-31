@@ -981,7 +981,7 @@ struct PopoverRootView: View {
                                     .lineLimit(1)
 
                                 ForEach(filteredShared) { bucket in
-                                    bucketBadge(bucket, now: now)
+                                    bucketBadge(bucket, fetchedAt: quota.fetchedDate, now: now)
                                 }
                             }
                         }
@@ -995,7 +995,7 @@ struct PopoverRootView: View {
                                     .lineLimit(1)
 
                                 ForEach(filteredDedicated) { bucket in
-                                    bucketBadge(bucket, now: now)
+                                    bucketBadge(bucket, fetchedAt: quota.fetchedDate, now: now)
                                 }
                             }
                         }
@@ -1040,13 +1040,13 @@ struct PopoverRootView: View {
     }
 
     @ViewBuilder
-    private func bucketBadge(_ bucket: QuotaBucket, now: Date) -> some View {
+    private func bucketBadge(_ bucket: QuotaBucket, fetchedAt: Date?, now: Date) -> some View {
         let winLabel = bucket.window == "weekly" ? "W" : (bucket.window == "5h" ? "5h" : bucket.window)
         if bucket.disabled {
             Text("\(winLabel) —")
                 .font(.caption2.monospaced())
                 .foregroundStyle(.secondary)
-        } else if bucket.isReady {
+        } else if bucket.isReady(fetchedAt: fetchedAt) {
             HStack(spacing: 3) {
                 Text(winLabel)
                     .font(.caption2)

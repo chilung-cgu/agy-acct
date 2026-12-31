@@ -676,17 +676,7 @@ public struct QuotaBucket: Sendable, Codable, Equatable, Identifiable {
     }
 
     public var resetDate: Date? {
-        guard let resetTime else { return nil }
-        let trimmed = resetTime.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return nil }
-        let withFrac = ISO8601DateFormatter()
-        withFrac.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        if let d = withFrac.date(from: trimmed) {
-            return d
-        }
-        let plain = ISO8601DateFormatter()
-        plain.formatOptions = [.withInternetDateTime]
-        return plain.date(from: trimmed)
+        parseISO8601Date(resetTime)
     }
 
     public var displayedPercent: Int? {
@@ -695,20 +685,75 @@ public struct QuotaBucket: Sendable, Codable, Equatable, Identifiable {
         return Int((clamped * 100).rounded())
     }
 
-    public var isReady: Bool {
-        guard !disabled, let rf = remainingFraction, rf.isFinite else {
+    private static let fullWindowSeconds: [String: TimeInterval] = [
+        "weekly": 7 * 86_400,
+        "5h": 5 * 3_600,
+    ]
+    private static let readyWindowToleranceSeconds: TimeInterval = 600
+
+    public func isReady(fetchedAt: Date?) -> Bool {
+        guard !disabled, let rf = remainingFraction, rf.isFinite, rf >= 0.9999 else {
             return false
+        }
+        let normalizedWindow = window.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if let fetchedAt, let fullWindow = Self.fullWindowSeconds[normalizedWindow] {
+            let resetTrimmed = resetTime?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            if resetTrimmed.isEmpty {
+                return true
+            }
+            let descEmpty = description?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true
+            guard descEmpty else {
+                return false
+            }
+            guard let resetDate else {
+                return false
+            }
+            return resetDate.timeIntervalSince(fetchedAt) >= (fullWindow - Self.readyWindowToleranceSeconds)
         }
         if let ready {
             return ready
         }
-        guard rf >= 0.9999 else {
-            return false
-        }
-        let descEmpty = description?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true
         let resetEmpty = resetTime?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true
-        return descEmpty || resetEmpty
+        if resetEmpty {
+            return true
+        }
+        return description?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true
     }
+
+    public var isReady: Bool {
+        isReady(fetchedAt: nil)
+    }
+}
+
+public func parseISO8601Date(_ raw: String?) -> Date? {
+    guard let raw else { return nil }
+    var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !s.isEmpty else { return nil }
+
+    if s.hasSuffix("z") {
+        s.removeLast()
+        s.append("Z")
+    } else if s.count >= 5 {
+        let tailStart = s.index(s.endIndex, offsetBy: -5)
+        let tail = s[tailStart...]
+        if let sign = tail.first, (sign == "+" || sign == "-") {
+            let digits = tail.dropFirst()
+            if digits.count == 4, digits.allSatisfy({ $0.isASCII && $0.isNumber }) {
+                let hh = digits.prefix(2)
+                let mm = digits.suffix(2)
+                s = String(s[..<tailStart]) + String(sign) + hh + ":" + mm
+            }
+        }
+    }
+
+    let withFrac = ISO8601DateFormatter()
+    withFrac.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+    if let d = withFrac.date(from: s) {
+        return d
+    }
+    let plain = ISO8601DateFormatter()
+    plain.formatOptions = [.withInternetDateTime]
+    return plain.date(from: s)
 }
 
 public struct QuotaGroup: Sendable, Codable, Equatable, Identifiable {
@@ -765,13 +810,21 @@ public struct QuotaGroup: Sendable, Codable, Equatable, Identifiable {
         sharedBuckets.first { !$0.disabled && $0.window.lowercased() == "weekly" }
     }
 
+    public func hasReadyBucket(fetchedAt: Date?) -> Bool {
+        sharedBuckets.contains { $0.isReady(fetchedAt: fetchedAt) }
+    }
+
     public var hasReadyBucket: Bool {
-        sharedBuckets.contains { $0.isReady }
+        hasReadyBucket(fetchedAt: nil)
+    }
+
+    public func isFullyReady(fetchedAt: Date?) -> Bool {
+        let active = sharedBuckets.filter { !$0.disabled }
+        return !active.isEmpty && active.allSatisfy { $0.isReady(fetchedAt: fetchedAt) }
     }
 
     public var isFullyReady: Bool {
-        let active = sharedBuckets.filter { !$0.disabled }
-        return !active.isEmpty && active.allSatisfy(\.isReady)
+        isFullyReady(fetchedAt: nil)
     }
 }
 
@@ -869,6 +922,10 @@ public struct AccountQuota: Sendable, Codable, Equatable, Identifiable {
         groups = try c.decodeIfPresent([QuotaGroup].self, forKey: .groups) ?? []
     }
 
+    public var fetchedDate: Date? {
+        parseISO8601Date(fetchedAt)
+    }
+
     public var hasUsableQuota: Bool {
         ok || stale
     }
@@ -935,16 +992,19 @@ public struct AccountQuota: Sendable, Codable, Equatable, Identifiable {
     }
 
     public var isGeminiReady: Bool {
-        geminiSharedBuckets.contains { $0.isReady }
+        let fetched = fetchedDate
+        return geminiSharedBuckets.contains { $0.isReady(fetchedAt: fetched) }
     }
 
     public var isGeminiWeeklyReady: Bool {
-        geminiSharedBuckets.contains { $0.window.lowercased() == "weekly" && $0.isReady }
+        let fetched = fetchedDate
+        return geminiSharedBuckets.contains { $0.window.lowercased() == "weekly" && $0.isReady(fetchedAt: fetched) }
     }
 
     public var isGeminiFullyReady: Bool {
+        let fetched = fetchedDate
         let active = geminiSharedBuckets.filter { !$0.disabled }
-        return !active.isEmpty && active.allSatisfy(\.isReady)
+        return !active.isEmpty && active.allSatisfy { $0.isReady(fetchedAt: fetched) }
     }
 
     public func reconcilingMetadata(

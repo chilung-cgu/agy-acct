@@ -608,8 +608,10 @@ struct AgyAcctCoreTests {
         weeklyDesc: String? = "You have used some of your weekly limit.",
         includeWeekly: Bool = true,
         fiveHourFraction: Double? = 1.0,
+        fiveHourReset: String? = "2026-12-27T05:00:00Z",
         fiveHourDesc: String? = "",
-        claudeFraction: Double? = 1.0
+        claudeFraction: Double? = 1.0,
+        fetchedAt: String? = nil
     ) -> AccountQuota {
         var gemBuckets: [QuotaBucket] = []
         if includeWeekly {
@@ -633,7 +635,7 @@ struct AgyAcctCoreTests {
                 window: "5h",
                 pool: "gemini-shared",
                 remainingFraction: fiveHourFraction,
-                resetTime: "2026-12-27T05:00:00Z",
+                resetTime: fiveHourReset,
                 disabled: false,
                 description: fiveHourDesc
             )
@@ -665,6 +667,7 @@ struct AgyAcctCoreTests {
             alias: alias,
             email: "\(alias)@example.com",
             ok: ok,
+            fetchedAt: fetchedAt,
             stale: stale,
             error: error,
             needsLogin: needsLogin,
@@ -1141,5 +1144,261 @@ struct AgyAcctCoreTests {
         #expect(ultraHost.conciseHubTierLabel == "Ultra")
         #expect(proHost.conciseHubTierLabel == "Pro")
         #expect(freeHost.conciseHubTierLabel == "Free")
+    }
+
+    @Test("parseISO8601Date parses Python isoformat, nanoseconds, lowercase z, and compact offsets")
+    func iso8601ParserFormats() {
+        let base = parseISO8601Date("2026-12-28T04:00:00Z")
+        #expect(base != nil)
+        #expect(parseISO8601Date("2026-12-28T04:00:00z") == base)
+        #expect(parseISO8601Date("2026-12-28T04:00:00+00:00") == base)
+        #expect(parseISO8601Date("2026-12-28T12:00:00+0800") == base)
+        #expect(parseISO8601Date("  2026-12-28T12:00:00+0800  ") == base)
+
+        let pyFrac = parseISO8601Date("2026-12-31T09:13:59.123456+00:00")
+        #expect(pyFrac != nil)
+        let nanoZ = parseISO8601Date("2026-12-28T12:00:00.123456789Z")
+        #expect(nanoZ != nil)
+        let compactFrac = parseISO8601Date("2026-12-28T12:00:00.123+0800")
+        #expect(compactFrac != nil)
+        if let base, let compactFrac {
+            #expect(abs(compactFrac.timeIntervalSince(base) - 0.123) < 0.002)
+        }
+
+        #expect(parseISO8601Date(nil) == nil)
+        #expect(parseISO8601Date("") == nil)
+        #expect(parseISO8601Date("   ") == nil)
+        #expect(parseISO8601Date("not-a-date") == nil)
+    }
+
+    @Test("Decoupled 100% reset with active countdown is not Ready, overrides cached ready:true, and sorts in Tier 1")
+    func decoupledResetReadyDetectionAndSorting() throws {
+        let fetchedIso = "2026-12-31T00:00:00.123456+00:00"
+        let fetched = try #require(parseISO8601Date(fetchedIso))
+        let now = try #require(parseISO8601Date("2026-12-31T00:00:00Z"))
+
+        // Full-window vs tolerance vs decoupled bucket checks
+        let fullWeekly = QuotaBucket(
+            id: "gemini-weekly",
+            name: "Weekly",
+            window: "weekly",
+            pool: "gemini-shared",
+            remainingFraction: 1.0,
+            resetTime: "2027-01-07T00:00:02Z",
+            disabled: false,
+            description: ""
+        )
+        let atToleranceWeekly = QuotaBucket(
+            id: "gemini-weekly",
+            name: "Weekly",
+            window: "weekly",
+            pool: "gemini-shared",
+            remainingFraction: 1.0,
+            resetTime: "2027-01-06T23:50:01Z",
+            disabled: false,
+            description: ""
+        )
+        let belowToleranceWeekly = QuotaBucket(
+            id: "gemini-weekly",
+            name: "Weekly",
+            window: "weekly",
+            pool: "gemini-shared",
+            remainingFraction: 1.0,
+            resetTime: "2027-01-06T23:49:59Z",
+            disabled: false,
+            description: ""
+        )
+        let decoupledWeekly = QuotaBucket(
+            id: "gemini-weekly",
+            name: "Weekly",
+            window: "weekly",
+            pool: "gemini-shared",
+            remainingFraction: 1.0,
+            resetTime: "2026-12-31T21:00:00Z",
+            disabled: false,
+            description: "",
+            ready: true  // stale cached JSON flag must be ignored when fetchedAt is present
+        )
+        let full5h = QuotaBucket(
+            id: "gemini-5h",
+            name: "5h",
+            window: "5h",
+            pool: "gemini-shared",
+            remainingFraction: 1.0,
+            resetTime: "2026-12-31T05:00:02Z",
+            disabled: false,
+            description: ""
+        )
+        let decoupled5h = QuotaBucket(
+            id: "gemini-5h",
+            name: "5h",
+            window: "5h",
+            pool: "gemini-shared",
+            remainingFraction: 1.0,
+            resetTime: "2026-12-31T02:00:00Z",
+            disabled: false,
+            description: ""
+        )
+        let badResetWeekly = QuotaBucket(
+            id: "gemini-weekly",
+            name: "Weekly",
+            window: "weekly",
+            pool: "gemini-shared",
+            remainingFraction: 1.0,
+            resetTime: "not-a-date",
+            disabled: false,
+            description: ""
+        )
+        let unknownWindow = QuotaBucket(
+            id: "custom",
+            name: "Daily",
+            window: "daily",
+            pool: "other",
+            remainingFraction: 1.0,
+            resetTime: "2026-12-31T02:00:00Z",
+            disabled: false,
+            description: ""
+        )
+
+        #expect(fullWeekly.isReady(fetchedAt: fetched) == true)
+        #expect(atToleranceWeekly.isReady(fetchedAt: fetched) == true)
+        #expect(belowToleranceWeekly.isReady(fetchedAt: fetched) == false)
+        #expect(decoupledWeekly.isReady(fetchedAt: fetched) == false)
+        #expect(full5h.isReady(fetchedAt: fetched) == true)
+        #expect(decoupled5h.isReady(fetchedAt: fetched) == false)
+        #expect(badResetWeekly.isReady(fetchedAt: fetched) == false)
+        #expect(unknownWindow.isReady(fetchedAt: fetched) == true)
+
+        // Old cached JSON with "ready": true on a decoupled bucket is overridden on decode
+        let legacyCachedJSON = """
+        {
+          "alias": "legacy_decoupled",
+          "email": "legacy@example.com",
+          "ok": true,
+          "fetched_at": "2026-12-31T00:00:00.123456+00:00",
+          "tier": "pro",
+          "tier_label": "Pro",
+          "groups": [
+            {
+              "name": "Gemini Models",
+              "buckets": [
+                {
+                  "id": "gemini-weekly",
+                  "name": "Weekly Limit Remaining",
+                  "window": "weekly",
+                  "pool": "gemini-shared",
+                  "remaining_fraction": 1.0,
+                  "reset_time": "2026-12-31T21:00:00Z",
+                  "disabled": false,
+                  "description": "",
+                  "ready": true
+                },
+                {
+                  "id": "gemini-5h",
+                  "name": "Five Hour Limit Remaining",
+                  "window": "5h",
+                  "pool": "gemini-shared",
+                  "remaining_fraction": 1.0,
+                  "reset_time": "2026-12-31T02:00:00Z",
+                  "disabled": false,
+                  "description": "",
+                  "ready": true
+                }
+              ]
+            }
+          ]
+        }
+        """
+        let decoded = try JSONDecoder().decode(AccountQuota.self, from: Data(legacyCachedJSON.utf8))
+        #expect(decoded.fetchedDate != nil)
+        #expect(decoded.isGeminiReady == false)
+        #expect(decoded.isGeminiWeeklyReady == false)
+        #expect(decoded.isGeminiFullyReady == false)
+        #expect(decoded.groups[0].hasReadyBucket(fetchedAt: decoded.fetchedDate) == false)
+        #expect(decoded.groups[0].isFullyReady(fetchedAt: decoded.fetchedDate) == false)
+
+        // switchMenuLabel, CD sorting, readyOnly, and group summary
+        let decAcct = makeAccount("decoupled", tier: .pro)
+        let longerAcct = makeAccount("longer_cd", tier: .pro)
+        let untouchedAcct = makeAccount("untouched", tier: .pro)
+        let staleReadyAcct = makeAccount("stale_ready", tier: .pro)
+
+        let decQuota = makeQuota(
+            alias: "decoupled",
+            tier: .pro,
+            weeklyFraction: 1.0,
+            weeklyReset: "2026-12-31T21:00:00Z",
+            weeklyDesc: "",
+            fiveHourFraction: 1.0,
+            fiveHourReset: "2026-12-31T02:00:00Z",
+            fiveHourDesc: "",
+            claudeFraction: 1.0,
+            fetchedAt: fetchedIso
+        )
+        let longerQuota = makeQuota(
+            alias: "longer_cd",
+            tier: .pro,
+            weeklyFraction: 0.50,
+            weeklyReset: "2027-01-03T00:00:00Z",
+            weeklyDesc: "used",
+            fiveHourFraction: 0.80,
+            fiveHourReset: "2026-12-31T03:00:00Z",
+            fiveHourDesc: "used",
+            claudeFraction: 1.0,
+            fetchedAt: fetchedIso
+        )
+        let untouchedQuota = makeQuota(
+            alias: "untouched",
+            tier: .pro,
+            weeklyFraction: 1.0,
+            weeklyReset: "2027-01-07T00:00:02Z",
+            weeklyDesc: "",
+            fiveHourFraction: 1.0,
+            fiveHourReset: "2026-12-31T05:00:02Z",
+            fiveHourDesc: "",
+            claudeFraction: 1.0,
+            fetchedAt: fetchedIso
+        )
+        // Stale fallback preserving prior fetchedAt 2h earlier remains Ready
+        let staleReadyQuota = makeQuota(
+            alias: "stale_ready",
+            ok: false,
+            stale: true,
+            error: "timeout",
+            tier: .pro,
+            weeklyFraction: 1.0,
+            weeklyReset: "2027-01-06T22:00:02Z",
+            weeklyDesc: "",
+            fiveHourFraction: 1.0,
+            fiveHourReset: "2026-12-31T03:00:02Z",
+            fiveHourDesc: "",
+            claudeFraction: 1.0,
+            fetchedAt: "2026-12-30T22:00:00+00:00"
+        )
+
+        #expect(switchMenuLabel(for: decAcct, quota: decQuota, now: now) == "decoupled [Pro] · G 100% ↻21h 0m · C 100%")
+        #expect(switchMenuLabel(for: untouchedAcct, quota: untouchedQuota, now: now) == "untouched [Pro] · G 100% (Ready) · C 100%")
+        #expect(staleReadyQuota.isGeminiWeeklyReady == true)
+        #expect(staleReadyQuota.isGeminiFullyReady == true)
+
+        let accounts = [untouchedAcct, longerAcct, staleReadyAcct, decAcct]
+        let quotas: [String: AccountQuota] = [
+            "decoupled": decQuota,
+            "longer_cd": longerQuota,
+            "untouched": untouchedQuota,
+            "stale_ready": staleReadyQuota,
+        ]
+
+        // Decoupled (21h CD) sorts in Tier 1 ahead of longer_cd (3d), followed by Tier 2 Ready (stale_ready, untouched)
+        let sorted = sortAccounts(accounts, quotaByAlias: quotas, mode: .geminiCdSoonest, readyOnly: false, proFirst: true)
+        #expect(sorted.map(\.alias) == ["decoupled", "longer_cd", "stale_ready", "untouched"])
+
+        // readyOnly excludes decoupled and longer_cd
+        let readyOnly = sortAccounts(accounts, quotaByAlias: quotas, mode: .geminiCdSoonest, readyOnly: true, proFirst: true)
+        #expect(readyOnly.map(\.alias) == ["stale_ready", "untouched"])
+
+        // Group summary counts only genuinely Ready accounts
+        let summary = computeAccountGroupSummary(accounts: accounts, quotaByAlias: quotas)
+        #expect(summary.readyCount == 2)
     }
 }

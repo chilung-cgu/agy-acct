@@ -138,7 +138,7 @@ private func geminiCDSortKey(
         )
     }
 
-    if weekly.isReady {
+    if weekly.isReady(fetchedAt: quota.fetchedDate) {
         let readyTier = proFirst ? (isPaid ? 2 : 4) : 2
         return GeminiCDSortKey(
             tier: readyTier,
@@ -333,7 +333,7 @@ public func switchMenuLabel(
                 let pct = Int((clamped * 100).rounded())
                 var token = "G \(pct)%"
                 if let weekly = quota.geminiWeeklyBucket,
-                   !weekly.isReady,
+                   !weekly.isReady(fetchedAt: quota.fetchedDate),
                    let resetDate = weekly.resetDate
                 {
                     token += " ↻\(formatCountdown(to: resetDate, now: now))"

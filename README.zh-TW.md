@@ -240,6 +240,8 @@ agy-acct quota --json                            # 輸出結構化 JSON
 
 關閉 `--no-pro-first`（或關閉 App 內的 **Pro First**）時，啟用中帳號回到四層 CD 排序（可用 -> `Ready` -> 已耗盡 -> 錯誤／缺資料），已暫停帳號同樣置底。
 
+> **`Ready` 與 `100%` 倒數中的差異**：僅當 `reset_time` 缺省或距離 `fetched_at` 符合完整未起算週期（每週約 `7d`、5 小時約 `5h`）時，該額度才會標記為 `Ready`。若遇到保留既有週期排程的獨立 `100%` 補額（例如全站重置或 banked quota 重置），系統仍會顯示真實的 `100% ↻<倒數>`，並在 `Gemini CD Soonest` 排序中歸類至第一層（可用且倒數中）。
+
 ### 運作方式與合規性說明
 
 - **僅透過官方 `agy` 執行期查詢**：不同於部分第三方工具直接拿 OAuth token 呼叫內部 API，`agy-acct quota` 是逐一透過未修改的官方 `agy usage --json` 指令查詢，憑證僅由官方執行檔本身使用。

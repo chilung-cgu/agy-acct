@@ -364,7 +364,7 @@ class TestAgyAcctCli(unittest.TestCase):
         bin_dir.mkdir(parents=True, exist_ok=True)
         fake_agy = bin_dir / "agy"
         script = f"""#!{sys.executable}
-import json, os, sys
+import datetime as dt, json, os, sys
 from pathlib import Path
 
 home = Path(os.environ.get("HOME", ""))
@@ -394,6 +394,9 @@ if email == "rotate@example.com" and tok_path.exists():
     tok_path.write_text(json.dumps(obj), encoding="utf-8")
 
 if email == "ready@example.com":
+    now_utc = dt.datetime.now(dt.timezone.utc)
+    weekly_full = (now_utc + dt.timedelta(days=7, seconds=2)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    five_hour_full = (now_utc + dt.timedelta(hours=5, seconds=2)).strftime("%Y-%m-%dT%H:%M:%SZ")
     payload = {{
         "status": "SUCCESS",
         "command": {{
@@ -408,7 +411,7 @@ if email == "ready@example.com":
                                 "name": "Weekly Limit Remaining",
                                 "window": "weekly",
                                 "remaining_fraction": 1.0,
-                                "reset_time": "2026-12-24T01:54:34Z",
+                                "reset_time": weekly_full,
                                 "description": "",
                             }},
                             {{
@@ -416,7 +419,65 @@ if email == "ready@example.com":
                                 "name": "Five Hour Limit Remaining",
                                 "window": "5h",
                                 "remaining_fraction": 1.0,
-                                "reset_time": "2026-12-17T06:54:34Z",
+                                "reset_time": five_hour_full,
+                                "description": "",
+                            }},
+                        ],
+                    }},
+                    {{
+                        "name": "Claude and GPT models",
+                        "buckets": [
+                            {{
+                                "id": "3p-weekly",
+                                "name": "Weekly Limit Remaining",
+                                "window": "weekly",
+                                "remaining_fraction": 0.42,
+                                "reset_time": "2026-12-22T07:41:07Z",
+                                "description": "You have used some of your weekly limit.",
+                            }},
+                            {{
+                                "id": "3p-5h",
+                                "name": "Five Hour Limit Remaining",
+                                "window": "5h",
+                                "disabled": True,
+                                "remaining_fraction": 1,
+                            }},
+                        ],
+                    }},
+                ]
+            }},
+        }},
+    }}
+    print(json.dumps(payload))
+    sys.exit(0)
+
+if email == "decoupled@example.com":
+    now_utc = dt.datetime.now(dt.timezone.utc)
+    weekly_decoupled = (now_utc + dt.timedelta(hours=21)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    five_hour_decoupled = (now_utc + dt.timedelta(hours=2)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    payload = {{
+        "status": "SUCCESS",
+        "command": {{
+            "name": "usage",
+            "data": {{
+                "groups": [
+                    {{
+                        "name": "Gemini Models",
+                        "buckets": [
+                            {{
+                                "id": "gemini-weekly",
+                                "name": "Weekly Limit Remaining",
+                                "window": "weekly",
+                                "remaining_fraction": 1.0,
+                                "reset_time": weekly_decoupled,
+                                "description": "",
+                            }},
+                            {{
+                                "id": "gemini-5h",
+                                "name": "Five Hour Limit Remaining",
+                                "window": "5h",
+                                "remaining_fraction": 1.0,
+                                "reset_time": five_hour_decoupled,
                                 "description": "",
                             }},
                         ],
@@ -685,8 +746,10 @@ print(json.dumps(payload))
         gem_weekly_desc: str = "You have used some of your weekly limit.",
         include_gem_weekly: bool = True,
         gem_5h_rf: float | None = 1.0,
+        gem_5h_reset: str | None = "2026-12-26T05:00:00Z",
         gem_5h_desc: str = "",
         claude_rf: float | None = 1.0,
+        fetched_at: str = "2026-12-26T00:00:00+00:00",
     ) -> dict:
         gem_buckets = []
         if include_gem_weekly:
@@ -699,18 +762,18 @@ print(json.dumps(payload))
                 "disabled": False,
                 "description": gem_weekly_desc,
             }
-            b["ready"] = self.mod._is_bucket_ready(b)
+            b["ready"] = self.mod._is_bucket_ready(b, fetched_at=fetched_at)
             gem_buckets.append(b)
         b5 = {
             "id": "gemini-5h",
             "name": "Five Hour Limit Remaining",
             "window": "5h",
             "remaining_fraction": gem_5h_rf,
-            "reset_time": "2026-12-27T05:00:00Z",
+            "reset_time": gem_5h_reset,
             "disabled": False,
             "description": gem_5h_desc,
         }
-        b5["ready"] = self.mod._is_bucket_ready(b5)
+        b5["ready"] = self.mod._is_bucket_ready(b5, fetched_at=fetched_at)
         gem_buckets.append(b5)
 
         groups = []
@@ -738,7 +801,7 @@ print(json.dumps(payload))
             "email": f"{alias}@example.com",
             "ok": ok,
             "source": "saved",
-            "fetched_at": "2026-12-26T00:00:00+00:00",
+            "fetched_at": fetched_at,
             "from_cache": True,
             "stale": stale,
             "error": error,
@@ -760,7 +823,7 @@ print(json.dumps(payload))
             self._make_quota_entry("t1_full_active", gem_weekly_rf=1.0, gem_weekly_reset="2026-12-28T12:00:00.123456789Z", gem_weekly_desc="You have used some of your weekly limit."),
             self._make_quota_entry("t4_login", ok=False, needs_login=True, error="Please sign in"),
             self._make_quota_entry("t1_same_high", gem_weekly_rf=0.80, gem_weekly_reset="2026-12-28T00:00:00Z"),
-            self._make_quota_entry("t2_ready_a", gem_weekly_rf=1.0, gem_weekly_reset="2026-12-26T00:00:00Z", gem_weekly_desc=""),
+            self._make_quota_entry("t2_ready_a", gem_weekly_rf=1.0, gem_weekly_reset="2027-01-02T00:00:02Z", gem_weekly_desc=""),
             self._make_quota_entry("t1_early_low", gem_weekly_rf=0.20, gem_weekly_reset="2026-12-27T01:00:00Z"),
             self._make_quota_entry("t3_zero_same_a", gem_weekly_rf=0.0, gem_weekly_reset="2026-12-29T00:00:00Z"),
             self._make_quota_entry("t1_half_pct", gem_weekly_rf=0.005, gem_weekly_reset="2026-12-28T06:00:00.5Z"),
@@ -799,15 +862,18 @@ print(json.dumps(payload))
         )
 
     def test_quota_cli_sort_flags_and_modes(self) -> None:
-        now_iso = dt.datetime.now(dt.timezone.utc).isoformat()
+        now_dt = dt.datetime.now(dt.timezone.utc)
+        now_iso = now_dt.isoformat()
+        full_weekly_reset = (now_dt + dt.timedelta(days=7, seconds=2)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        full_5h_reset = (now_dt + dt.timedelta(hours=5, seconds=2)).strftime("%Y-%m-%dT%H:%M:%SZ")
         specs = [
-            ("z_ready", 1.0, "2026-12-26T00:00:00Z", "", 1.0, "", 0.20),
-            ("a_tiny", 0.003, "2026-12-27T01:00:00Z", "used", 0.003, "used", 0.90),
-            ("m_soon", 0.30, "2026-12-27T05:00:00Z", "used", 0.80, "used", 0.50),
-            ("b_later", 0.85, "2026-12-30T05:00:00Z", "used", 0.85, "used", 0.10),
+            ("z_ready", 1.0, full_weekly_reset, "", 1.0, full_5h_reset, "", 0.20),
+            ("a_tiny", 0.003, "2026-12-27T01:00:00Z", "used", 0.003, "2026-12-27T05:00:00Z", "used", 0.90),
+            ("m_soon", 0.30, "2026-12-27T05:00:00Z", "used", 0.80, "2026-12-27T05:00:00Z", "used", 0.50),
+            ("b_later", 0.85, "2026-12-30T05:00:00Z", "used", 0.85, "2026-12-27T05:00:00Z", "used", 0.10),
         ]
         cache_accounts = {}
-        for alias, w_rf, w_reset, w_desc, h_rf, h_desc, c_rf in specs:
+        for alias, w_rf, w_reset, w_desc, h_rf, h_reset, h_desc, c_rf in specs:
             rt = f"rt-{alias}"
             self._seed_quota_account(alias, f"{alias}@example.com", rt)
             obj = {"auth_method": "consumer", "id_token_email": f"{alias}@example.com", "token": {"refresh_token": rt}}
@@ -817,10 +883,11 @@ print(json.dumps(payload))
                 gem_weekly_reset=w_reset,
                 gem_weekly_desc=w_desc,
                 gem_5h_rf=h_rf,
+                gem_5h_reset=h_reset,
                 gem_5h_desc=h_desc,
                 claude_rf=c_rf,
+                fetched_at=now_iso,
             )
-            entry["fetched_at"] = now_iso
             entry["rt_hash"] = self.mod.token_hash(obj)
             cache_accounts[alias] = entry
         self.mod._save_quota_cache({"accounts": cache_accounts})
@@ -1464,20 +1531,32 @@ print(json.dumps(payload))
         self.assertLess(max(paid_idx), min(free_idx))
 
         # 3. --ready-scope gemini vs any (CLI integration with quota cache)
-        now_iso = dt.datetime.now(dt.timezone.utc).isoformat()
+        now_dt = dt.datetime.now(dt.timezone.utc)
+        now_iso = now_dt.isoformat()
+        full_weekly_reset = (now_dt + dt.timedelta(days=7, seconds=2)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        full_5h_reset = (now_dt + dt.timedelta(hours=5, seconds=2)).strftime("%Y-%m-%dT%H:%M:%SZ")
         self._seed_quota_account("gem_ready", "gem_ready@example.com", "rt-gr")
         self._seed_quota_account("claude_only_ready", "claude_only_ready@example.com", "rt-cr")
         self._seed_quota_account("paused_ready", "paused_ready@example.com", "rt-pr")
         self.mod.save_meta({"paused_ready": {"email": "paused_ready@example.com", "disabled": True}})
         cache_accts = {}
-        for alias, rt, gw_rf, gw_desc, h_rf, h_desc, c_rf in [
-            ("gem_ready", "rt-gr", 1.0, "", 1.0, "", 0.3),
-            ("claude_only_ready", "rt-cr", 0.4, "used", 0.5, "used", 1.0),
-            ("paused_ready", "rt-pr", 1.0, "", 1.0, "", 1.0),
+        for alias, rt, gw_rf, gw_reset, gw_desc, h_rf, h_reset, h_desc, c_rf in [
+            ("gem_ready", "rt-gr", 1.0, full_weekly_reset, "", 1.0, full_5h_reset, "", 0.3),
+            ("claude_only_ready", "rt-cr", 0.4, "2026-12-28T00:00:00Z", "used", 0.5, "2026-12-27T05:00:00Z", "used", 1.0),
+            ("paused_ready", "rt-pr", 1.0, full_weekly_reset, "", 1.0, full_5h_reset, "", 1.0),
         ]:
             obj = {"auth_method": "consumer", "id_token_email": f"{alias}@example.com", "token": {"refresh_token": rt}}
-            e = self._make_quota_entry(alias, gem_weekly_rf=gw_rf, gem_weekly_desc=gw_desc, gem_5h_rf=h_rf, gem_5h_desc=h_desc, claude_rf=c_rf)
-            e["fetched_at"] = now_iso
+            e = self._make_quota_entry(
+                alias,
+                gem_weekly_rf=gw_rf,
+                gem_weekly_reset=gw_reset,
+                gem_weekly_desc=gw_desc,
+                gem_5h_rf=h_rf,
+                gem_5h_reset=h_reset,
+                gem_5h_desc=h_desc,
+                claude_rf=c_rf,
+                fetched_at=now_iso,
+            )
             e["rt_hash"] = self.mod.token_hash(obj)
             cache_accts[alias] = e
         self.mod._save_quota_cache({"accounts": cache_accts})
@@ -1763,6 +1842,231 @@ print(json.dumps(payload))
             self.assertNotIn("$", txt)
         finally:
             conn1.close()
+
+    # --- v0.3.1 decoupled reset / full-window Ready tests ---
+
+    def test_decoupled_reset_full_window_ready_detection_and_sort(self) -> None:
+        base_dt = dt.datetime(2026, 12, 31, 0, 0, 0, tzinfo=dt.timezone.utc)
+        base_iso = base_dt.isoformat()
+
+        def iso_plus(**kw: int) -> str:
+            return (base_dt + dt.timedelta(**kw)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+        # 1. Direct _is_bucket_ready boundary checks (string & datetime fetched_at)
+        self.assertTrue(self.mod._is_bucket_ready(
+            {"window": "weekly", "remaining_fraction": 1.0, "description": "", "reset_time": iso_plus(days=7, seconds=2)},
+            fetched_at=base_iso,
+        ))
+        self.assertTrue(self.mod._is_bucket_ready(
+            {"window": " Weekly ", "remaining_fraction": 1.0, "description": "", "reset_time": iso_plus(days=7, seconds=-600)},
+            fetched_at=base_dt,
+        ))
+        self.assertFalse(self.mod._is_bucket_ready(
+            {"window": "weekly", "remaining_fraction": 1.0, "description": "", "reset_time": iso_plus(days=7, seconds=-601)},
+            fetched_at=base_iso,
+        ))
+        self.assertFalse(self.mod._is_bucket_ready(
+            {"window": "weekly", "remaining_fraction": 1.0, "description": "", "reset_time": iso_plus(hours=21)},
+            fetched_at=base_iso,
+        ))
+        self.assertTrue(self.mod._is_bucket_ready(
+            {"window": "5h", "remaining_fraction": 1.0, "description": "", "reset_time": iso_plus(hours=5, seconds=2)},
+            fetched_at=base_iso,
+        ))
+        self.assertTrue(self.mod._is_bucket_ready(
+            {"window": " 5H ", "remaining_fraction": 1.0, "description": "", "reset_time": iso_plus(hours=5, seconds=-600)},
+            fetched_at=base_dt.replace(tzinfo=None),  # naive datetime treated as UTC
+        ))
+        self.assertFalse(self.mod._is_bucket_ready(
+            {"window": "5h", "remaining_fraction": 1.0, "description": "", "reset_time": iso_plus(hours=2)},
+            fetched_at=base_iso,
+        ))
+        # Unparseable reset_time with known window + valid fetched_at -> False
+        self.assertFalse(self.mod._is_bucket_ready(
+            {"window": "weekly", "remaining_fraction": 1.0, "description": "", "reset_time": "not-a-date"},
+            fetched_at=base_iso,
+        ))
+        # Omitted/whitespace reset_time -> True even with fetched_at present
+        self.assertTrue(self.mod._is_bucket_ready(
+            {"window": "weekly", "remaining_fraction": 1.0, "description": "used", "reset_time": "   "},
+            fetched_at=base_iso,
+        ))
+        # Unknown window or absent fetched_at -> fallback True when description is empty
+        self.assertTrue(self.mod._is_bucket_ready(
+            {"window": "daily", "remaining_fraction": 1.0, "description": "", "reset_time": iso_plus(hours=2)},
+            fetched_at=base_iso,
+        ))
+        self.assertTrue(self.mod._is_bucket_ready(
+            {"window": "weekly", "remaining_fraction": 1.0, "description": "", "reset_time": iso_plus(hours=21)},
+            fetched_at=None,
+        ))
+        # Non-empty description is never Ready even with full-window reset
+        self.assertFalse(self.mod._is_bucket_ready(
+            {"window": "weekly", "remaining_fraction": 1.0, "description": "used", "reset_time": iso_plus(days=7, seconds=2)},
+            fetched_at=base_iso,
+        ))
+
+        # 2. End-to-end CLI with decoupled reset vs untouched Ready vs longer active CD
+        log_path = self.tmp_path / "agy_decoupled_calls.jsonl"
+        self._install_fake_agy(log_path)
+        self._seed_quota_account("acctdecoupled", "decoupled@example.com", "rt-dec")
+        self._seed_quota_account("acctready", "ready@example.com", "rt-rdy")
+
+        buf_json = io.StringIO()
+        with mock.patch.object(self.mod, "read_active_credential", return_value=None), \
+             mock.patch.object(sys, "argv", ["agy-acct", "quota", "--sort", "cd", "--json"]), \
+             contextlib.redirect_stdout(buf_json):
+            self.assertEqual(self.mod.main(), 0)
+        accts_list = json.loads(buf_json.getvalue())["accounts"]
+        self.assertEqual([a["alias"] for a in accts_list], ["acctdecoupled", "acctready"])
+        dec_buckets = accts_list[0]["groups"][0]["buckets"]
+        rdy_buckets = accts_list[1]["groups"][0]["buckets"]
+        self.assertFalse(dec_buckets[0]["ready"])
+        self.assertFalse(dec_buckets[1]["ready"])
+        self.assertTrue(rdy_buckets[0]["ready"])
+        self.assertTrue(rdy_buckets[1]["ready"])
+
+        # CLI text renders decoupled as 100% ↻<countdown>, NOT (Ready)
+        buf_txt = io.StringIO()
+        with mock.patch.object(self.mod, "read_active_credential", return_value=None), \
+             mock.patch.object(sys, "argv", ["agy-acct", "quota", "--sort", "cd"]), \
+             contextlib.redirect_stdout(buf_txt):
+            self.assertEqual(self.mod.main(), 0)
+        lines = [ln for ln in buf_txt.getvalue().splitlines() if ln.strip()]
+        dec_line = next(ln for ln in lines if ln.startswith("acctdecoupled"))
+        rdy_line = next(ln for ln in lines if ln.startswith("acctready"))
+        self.assertNotIn("(Ready)", dec_line)
+        self.assertRegex(dec_line, r"W 100% ↻(20h|21h)")
+        self.assertRegex(dec_line, r"5h 100% ↻(1h|2h)")
+        self.assertIn("W 100% (Ready)", rdy_line)
+        self.assertIn("5h 100% (Ready)", rdy_line)
+
+        # --ready-only excludes decoupled (both gemini and any scope)
+        for extra in ([], ["--ready-scope", "any"]):
+            buf_ro = io.StringIO()
+            with mock.patch.object(self.mod, "read_active_credential", return_value=None), \
+                 mock.patch.object(sys, "argv", ["agy-acct", "quota", "--ready-only", "--json", *extra]), \
+                 contextlib.redirect_stdout(buf_ro):
+                self.assertEqual(self.mod.main(), 0)
+            self.assertEqual([a["alias"] for a in json.loads(buf_ro.getvalue())["accounts"]], ["acctready"])
+
+        # Sorting: decoupled (21h CD, 100%) beats longer active CD (3d) and untouched Ready (Tier 2)
+        items = [
+            self._make_quota_entry("untouched", gem_weekly_rf=1.0, gem_weekly_reset=iso_plus(days=7, seconds=2), gem_weekly_desc="", fetched_at=base_iso),
+            self._make_quota_entry("longer_cd", gem_weekly_rf=0.5, gem_weekly_reset=iso_plus(days=3), gem_weekly_desc="used", fetched_at=base_iso),
+            self._make_quota_entry("decoupled", gem_weekly_rf=1.0, gem_weekly_reset=iso_plus(hours=21), gem_weekly_desc="", fetched_at=base_iso),
+        ]
+        self.assertEqual(
+            [a["alias"] for a in self.mod._sort_quota_accounts(items, sort_mode="cd")],
+            ["decoupled", "longer_cd", "untouched"],
+        )
+
+    def test_old_cached_ready_true_is_overridden_and_stale_fallback_preserves_fetched_at(self) -> None:
+        now_dt = dt.datetime.now(dt.timezone.utc)
+        now_iso = now_dt.isoformat()
+
+        # 1. Old v0.3.0 quota.json cached "ready": True on a decoupled-reset bucket must be recomputed to False
+        self._seed_quota_account("oldcache", "oldcache@example.com", "rt-oldcache")
+        old_obj = {"auth_method": "consumer", "id_token_email": "oldcache@example.com", "token": {"refresh_token": "rt-oldcache"}}
+        decoupled_reset = (now_dt + dt.timedelta(hours=21)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        five_hour_full = (now_dt + dt.timedelta(hours=5, seconds=2)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        self.mod._save_quota_cache({
+            "accounts": {
+                "oldcache": {
+                    "alias": "oldcache",
+                    "email": "oldcache@example.com",
+                    "ok": True,
+                    "source": "saved",
+                    "fetched_at": now_iso,
+                    "from_cache": False,
+                    "stale": False,
+                    "error": None,
+                    "needs_login": False,
+                    "token_rotated": False,
+                    "rt_hash": self.mod.token_hash(old_obj),
+                    "groups": [{
+                        "name": "Gemini Models",
+                        "buckets": [
+                            {
+                                "id": "gemini-weekly",
+                                "name": "Weekly Limit Remaining",
+                                "window": "weekly",
+                                "pool": "gemini-shared",
+                                "remaining_fraction": 1.0,
+                                "reset_time": decoupled_reset,
+                                "disabled": False,
+                                "description": "",
+                                "ready": True,  # stale v0.3.0 flag
+                            },
+                            {
+                                "id": "gemini-5h",
+                                "name": "Five Hour Limit Remaining",
+                                "window": "5h",
+                                "pool": "gemini-shared",
+                                "remaining_fraction": 1.0,
+                                "reset_time": five_hour_full,
+                                "disabled": False,
+                                "description": "",
+                                "ready": True,
+                            },
+                        ],
+                    }],
+                }
+            }
+        })
+
+        buf_json = io.StringIO()
+        with mock.patch.object(self.mod, "read_active_credential", return_value=None), \
+             mock.patch.object(sys, "argv", ["agy-acct", "quota", "oldcache", "--json"]), \
+             contextlib.redirect_stdout(buf_json):
+            self.assertEqual(self.mod.main(), 0)
+        acct = json.loads(buf_json.getvalue())["accounts"][0]
+        self.assertTrue(acct["from_cache"])
+        buckets = acct["groups"][0]["buckets"]
+        self.assertFalse(buckets[0]["ready"])
+        self.assertTrue(buckets[1]["ready"])
+
+        # 2. Stale fallback when live refresh fails MUST preserve prior fetched_at so Ready stays Ready
+        log_path = self.tmp_path / "agy_stale_calls.jsonl"
+        self._install_fake_agy(log_path)
+        self._seed_quota_account("stalerdy", "expired@example.com", "rt-stale")
+        stale_obj = {"auth_method": "consumer", "id_token_email": "expired@example.com", "token": {"refresh_token": "rt-stale"}}
+        old_fetched_dt = now_dt - dt.timedelta(hours=2)
+        old_fetched_iso = old_fetched_dt.isoformat()
+        orig_weekly = (old_fetched_dt + dt.timedelta(days=7, seconds=2)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        orig_5h = (old_fetched_dt + dt.timedelta(hours=5, seconds=2)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        prev_entry = self._make_quota_entry(
+            "stalerdy",
+            gem_weekly_rf=1.0,
+            gem_weekly_reset=orig_weekly,
+            gem_weekly_desc="",
+            gem_5h_rf=1.0,
+            gem_5h_reset=orig_5h,
+            gem_5h_desc="",
+            fetched_at=old_fetched_iso,
+        )
+        prev_entry["rt_hash"] = self.mod.token_hash(stale_obj)
+        self.mod._save_quota_cache({"accounts": {"stalerdy": prev_entry}})
+
+        buf_stale = io.StringIO()
+        with mock.patch.object(self.mod, "read_active_credential", return_value=None), \
+             mock.patch.object(sys, "argv", ["agy-acct", "quota", "stalerdy", "--json"]), \
+             contextlib.redirect_stdout(buf_stale):
+            rc = self.mod.main()
+        self.assertEqual(rc, 1)  # stale entry => non-zero exit
+        stale_acct = json.loads(buf_stale.getvalue())["accounts"][0]
+        self.assertTrue(stale_acct["stale"])
+        self.assertEqual(stale_acct["fetched_at"], old_fetched_iso)
+        stale_buckets = stale_acct["groups"][0]["buckets"]
+        self.assertTrue(stale_buckets[0]["ready"])
+        self.assertTrue(stale_buckets[1]["ready"])
+        self.assertTrue(self.mod._is_gemini_weekly_ready(stale_acct))
+        self.assertTrue(self.mod._is_gemini_ready(stale_acct))
+
+        # Saved cache on disk also preserves old_fetched_iso and ready == True
+        cached_on_disk = self.mod._load_quota_cache()["accounts"]["stalerdy"]
+        self.assertEqual(cached_on_disk["fetched_at"], old_fetched_iso)
+        self.assertTrue(cached_on_disk["groups"][0]["buckets"][0]["ready"])
 
 
 if __name__ == "__main__":

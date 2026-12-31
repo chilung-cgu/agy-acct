@@ -240,6 +240,8 @@ With `--sort cd --pro-first` (and in the macOS app with **Pro First** toggled ON
 
 With `--no-pro-first` (or **Pro First** OFF), active accounts use the 4-tier CD order (usable -> `Ready` -> depleted -> error/missing), keeping paused accounts at the bottom.
 
+> **Ready vs. active `100%` countdown**: A bucket is marked `Ready` only when its `reset_time` is omitted or spans a full untouched window (`~7d` for weekly / `~5h` for 5-hour from `fetched_at`). Decoupled `100%` refills that preserve an existing schedule (such as global resets or banked quota resets) continue showing `100% ↻<countdown>` and rank in Tier 1 under `Gemini CD Soonest`.
+
 ### How It Works & Terms of Service Compliance
 
 - **Official runtime only**: Unlike third-party monitors that call internal Google APIs directly with extracted tokens, `agy-acct quota` runs the unmodified official `agy usage --json` command per account so OAuth credentials are only ever processed by the official `agy` binary.

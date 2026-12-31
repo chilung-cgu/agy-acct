@@ -53,7 +53,7 @@ from pathlib import Path
 from typing import Any
 from xml.sax.saxutils import escape as xml_escape
 
-__version__ = "0.3.0"
+__version__ = "0.3.1"
 
 ACCOUNTS_DIR = Path.home() / ".gemini" / "antigravity-cli" / "accounts"
 META_FILE = ACCOUNTS_DIR / ".meta.json"
@@ -3323,7 +3323,10 @@ def _is_dedicated_bucket(bucket: dict[str, Any], group_name: str = "") -> bool:
     return _bucket_pool(bucket, group_name) == "gemini-dedicated"
 
 
-def _ensure_groups_have_pools(groups: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def _ensure_groups_have_pools(
+    groups: list[dict[str, Any]],
+    fetched_at: str | dt.datetime | None = None,
+) -> list[dict[str, Any]]:
     normalized: list[dict[str, Any]] = []
     for g in groups:
         if not isinstance(g, dict):
@@ -3335,14 +3338,16 @@ def _ensure_groups_have_pools(groups: list[dict[str, Any]]) -> list[dict[str, An
                 continue
             nb = dict(b)
             nb["pool"] = _bucket_pool(nb, gname)
-            if "ready" not in nb:
-                nb["ready"] = _is_bucket_ready(nb)
+            nb["ready"] = _is_bucket_ready(nb, fetched_at=fetched_at)
             new_buckets.append(nb)
         normalized.append({"name": gname, "buckets": new_buckets})
     return normalized
 
 
-def _normalize_usage(payload: dict[str, Any]) -> list[dict[str, Any]] | None:
+def _normalize_usage(
+    payload: dict[str, Any],
+    fetched_at: str | dt.datetime | None = None,
+) -> list[dict[str, Any]] | None:
     cmd = payload.get("command")
     if not isinstance(cmd, dict):
         return None
@@ -3387,7 +3392,7 @@ def _normalize_usage(payload: dict[str, Any]) -> list[dict[str, Any]] | None:
                 "disabled": disabled,
                 "description": str(b.get("description", "")),
             }
-            bucket_dict["ready"] = _is_bucket_ready(bucket_dict)
+            bucket_dict["ready"] = _is_bucket_ready(bucket_dict, fetched_at=fetched_at)
             buckets.append(bucket_dict)
         groups.append({
             "name": gname,
@@ -3404,13 +3409,17 @@ def _first_non_empty_line(text: str, max_len: int = 300) -> str:
     return ""
 
 
-def _parse_usage_output(stdout: str, stderr: str = "") -> tuple[list[dict[str, Any]] | None, str | None, bool]:
+def _parse_usage_output(
+    stdout: str,
+    stderr: str = "",
+    fetched_at: str | dt.datetime | None = None,
+) -> tuple[list[dict[str, Any]] | None, str | None, bool]:
     text = (stdout or "").strip()
     if text:
         try:
             parsed = json.loads(text)
             if isinstance(parsed, dict) and parsed.get("status") == "SUCCESS":
-                groups = _normalize_usage(parsed)
+                groups = _normalize_usage(parsed, fetched_at=fetched_at)
                 if groups is not None:
                     return groups, None, False
                 err = _first_non_empty_line(str(parsed.get("error") or parsed.get("response") or text))
@@ -3433,7 +3442,12 @@ def _parse_usage_output(stdout: str, stderr: str = "") -> tuple[list[dict[str, A
     return None, err_line, "sign in" in lower
 
 
-def _execute_agy_usage(cwd: str, env: dict[str, str], timeout: int) -> tuple[list[dict[str, Any]] | None, str | None, bool]:
+def _execute_agy_usage(
+    cwd: str,
+    env: dict[str, str],
+    timeout: int,
+    fetched_at: str | dt.datetime | None = None,
+) -> tuple[list[dict[str, Any]] | None, str | None, bool]:
     try:
         binary = agy_bin()
     except FileNotFoundError as exc:
@@ -3458,7 +3472,7 @@ def _execute_agy_usage(cwd: str, env: dict[str, str], timeout: int) -> tuple[lis
             pass
         proc.wait()
         return None, f"timed out after {timeout}s", False
-    return _parse_usage_output(stdout, stderr)
+    return _parse_usage_output(stdout, stderr, fetched_at=fetched_at)
 
 
 def _persist_rotated_token(alias: str, orig_obj: dict[str, Any], updated_cred: dict[str, Any]) -> tuple[bool, str]:
@@ -3499,7 +3513,13 @@ def _persist_rotated_token(alias: str, orig_obj: dict[str, Any], updated_cred: d
     return True, cand_hash
 
 
-def _run_agy_usage_isolated(alias: str, obj: dict[str, Any], timeout: int) -> dict[str, Any]:
+def _run_agy_usage_isolated(
+    alias: str,
+    obj: dict[str, Any],
+    timeout: int,
+    *,
+    fetched_at: str | dt.datetime | None = None,
+) -> dict[str, Any]:
     tmp = tempfile.mkdtemp(prefix="agy-acct-quota-")
     os.chmod(tmp, 0o700)
     try:
@@ -3523,7 +3543,7 @@ def _run_agy_usage_isolated(alias: str, obj: dict[str, Any], timeout: int) -> di
             "AGY_CLI_FORCE_FILE_TOKEN_STORAGE": "1",
             "AGY_CLI_DISABLE_AUTO_UPDATE": "1",
         }
-        groups, err, needs_login = _execute_agy_usage(cwd=tmp, env=env, timeout=timeout)
+        groups, err, needs_login = _execute_agy_usage(cwd=tmp, env=env, timeout=timeout, fetched_at=fetched_at)
 
         token_rotated = False
         new_rhash = token_hash(obj)
@@ -3549,10 +3569,16 @@ def _run_agy_usage_isolated(alias: str, obj: dict[str, Any], timeout: int) -> di
         shutil.rmtree(tmp, ignore_errors=True)
 
 
-def _run_agy_usage_live(obj: dict[str, Any], timeout: int, *, alias: str | None = None) -> dict[str, Any]:
+def _run_agy_usage_live(
+    obj: dict[str, Any],
+    timeout: int,
+    *,
+    alias: str | None = None,
+    fetched_at: str | dt.datetime | None = None,
+) -> dict[str, Any]:
     env = os.environ.copy()
     env["AGY_CLI_DISABLE_AUTO_UPDATE"] = "1"
-    groups, err, needs_login = _execute_agy_usage(cwd=str(Path.home()), env=env, timeout=timeout)
+    groups, err, needs_login = _execute_agy_usage(cwd=str(Path.home()), env=env, timeout=timeout, fetched_at=fetched_at)
 
     token_rotated = False
     new_rhash = token_hash(obj)
@@ -3625,7 +3651,17 @@ def _short_quota_group_name(name: str) -> str:
     return parts[0] if parts else name
 
 
-def _is_bucket_ready(bucket: dict[str, Any]) -> bool:
+_FULL_WINDOW_SECONDS: dict[str, int] = {
+    "weekly": 7 * 86400,
+    "5h": 5 * 3600,
+}
+_READY_WINDOW_TOLERANCE_SECONDS = 600
+
+
+def _is_bucket_ready(
+    bucket: dict[str, Any],
+    fetched_at: str | dt.datetime | None = None,
+) -> bool:
     if bucket.get("disabled"):
         return False
     rf = bucket.get("remaining_fraction")
@@ -3637,9 +3673,27 @@ def _is_bucket_ready(bucket: dict[str, Any]) -> bool:
         return False
     if not math.isfinite(val) or val < 0.9999:
         return False
-    desc = str(bucket.get("description") or "").strip()
     reset = str(bucket.get("reset_time") or "").strip()
-    return (not desc) or (not reset)
+    if not reset:
+        return True
+    desc = str(bucket.get("description") or "").strip()
+    if desc:
+        return False
+    win = str(bucket.get("window") or "").strip().lower()
+    full_window = _FULL_WINDOW_SECONDS.get(win)
+    if full_window is not None and fetched_at is not None:
+        if isinstance(fetched_at, dt.datetime):
+            fetched_dt: dt.datetime | None = (
+                fetched_at if fetched_at.tzinfo is not None else fetched_at.replace(tzinfo=dt.timezone.utc)
+            )
+        else:
+            fetched_dt = _parse_iso_dt(fetched_at)
+        if fetched_dt is not None:
+            reset_dt = _parse_iso_dt(reset)
+            if reset_dt is None:
+                return False
+            return (reset_dt - fetched_dt).total_seconds() >= (full_window - _READY_WINDOW_TOLERANCE_SECONDS)
+    return True
 
 
 def _displayed_percent(rf: float) -> int:
@@ -3737,12 +3791,13 @@ def _quota_group_effective_fraction(item: dict[str, Any], keyword: str) -> float
 
 
 def _is_gemini_ready(item: dict[str, Any]) -> bool:
-    return any(_is_bucket_ready(b) for b in _gemini_shared_buckets(item))
+    fetched_at = item.get("fetched_at")
+    return any(_is_bucket_ready(b, fetched_at=fetched_at) for b in _gemini_shared_buckets(item))
 
 
 def _is_gemini_weekly_ready(item: dict[str, Any]) -> bool:
     weekly = _gemini_weekly_bucket(item)
-    return weekly is not None and _is_bucket_ready(weekly)
+    return weekly is not None and _is_bucket_ready(weekly, fetched_at=item.get("fetched_at"))
 
 
 def _is_paid_tier(item: dict[str, Any]) -> bool:
@@ -3777,7 +3832,7 @@ def _gemini_cd_sort_key(
         return (error_tier, 0.0, 0, 0.0, alias_lower, alias)
     if math.isnan(rf) or math.isinf(rf):
         return (error_tier, 0.0, 0, 0.0, alias_lower, alias)
-    if _is_bucket_ready(weekly):
+    if _is_bucket_ready(weekly, fetched_at=item.get("fetched_at")):
         ready_tier = (2 if is_paid else 4) if pro_first else 2
         return (ready_tier, 0.0, paid_rank if pro_first else 0, 0.0, alias_lower, alias)
     reset_dt = _parse_iso_dt(weekly.get("reset_time"))
@@ -3850,7 +3905,11 @@ def _sort_quota_accounts(
     raise ValueError(f"Unsupported sort mode: {sort_mode!r}")
 
 
-def _format_quota_group_summary(group: dict[str, Any], now: dt.datetime) -> str:
+def _format_quota_group_summary(
+    group: dict[str, Any],
+    now: dt.datetime,
+    fetched_at: str | dt.datetime | None = None,
+) -> str:
     label = _short_quota_group_name(str(group.get("name", "")))
     buckets = group.get("buckets") or []
     parts: list[str] = []
@@ -3860,7 +3919,7 @@ def _format_quota_group_summary(group: dict[str, Any], now: dt.datetime) -> str:
         if b.get("disabled"):
             parts.append(f"{wtag} —")
             continue
-        if _is_bucket_ready(b):
+        if _is_bucket_ready(b, fetched_at=fetched_at):
             parts.append(f"{wtag} 100% (Ready)")
             continue
         rf = b.get("remaining_fraction")
@@ -3932,7 +3991,10 @@ def cmd_quota(args: argparse.Namespace) -> int:
             reused["from_cache"] = True
             reused["stale"] = False
             reused["token_rotated"] = False
-            reused["groups"] = _ensure_groups_have_pools(reused.get("groups") or [])
+            reused["groups"] = _ensure_groups_have_pools(
+                reused.get("groups") or [],
+                fetched_at=reused.get("fetched_at"),
+            )
             results_by_alias[alias] = reused
         else:
             is_live = bool(active_email) and email.strip().lower() == active_email
@@ -3943,25 +4005,26 @@ def cmd_quota(args: argparse.Namespace) -> int:
         email = str(obj.get("id_token_email", ""))
         fetched_at = dt.datetime.now(dt.timezone.utc).isoformat()
         if is_live:
-            raw = _run_agy_usage_live(obj, timeout=timeout, alias=alias)
+            raw = _run_agy_usage_live(obj, timeout=timeout, alias=alias, fetched_at=fetched_at)
         else:
-            raw = _run_agy_usage_isolated(alias, obj, timeout=timeout)
+            raw = _run_agy_usage_isolated(alias, obj, timeout=timeout, fetched_at=fetched_at)
 
         prev = cached_accounts.get(alias) if isinstance(cached_accounts.get(alias), dict) else None
         if not raw["ok"] and prev and prev.get("ok") and prev.get("groups"):
+            prev_fetched_at = prev.get("fetched_at") or fetched_at
             entry = {
                 "alias": alias,
                 "email": email,
                 "ok": False,
                 "source": raw["source"],
-                "fetched_at": fetched_at,
+                "fetched_at": prev_fetched_at,
                 "from_cache": False,
                 "stale": True,
                 "error": raw["error"],
                 "needs_login": raw["needs_login"],
                 "token_rotated": False,
                 "rt_hash": token_hash(obj),
-                "groups": _ensure_groups_have_pools(prev["groups"]),
+                "groups": _ensure_groups_have_pools(prev["groups"], fetched_at=prev_fetched_at),
             }
         else:
             entry = {
@@ -3976,7 +4039,7 @@ def cmd_quota(args: argparse.Namespace) -> int:
                 "needs_login": bool(raw["needs_login"]),
                 "token_rotated": bool(raw["token_rotated"]),
                 "rt_hash": raw["rt_hash"],
-                "groups": _ensure_groups_have_pools(raw["groups"]),
+                "groups": _ensure_groups_have_pools(raw["groups"], fetched_at=fetched_at),
             }
         return alias, entry
 
@@ -3992,7 +4055,10 @@ def cmd_quota(args: argparse.Namespace) -> int:
                     kept["stale"] = True
                     kept["error"] = entry["error"]
                     kept["needs_login"] = entry["needs_login"]
-                    kept["groups"] = _ensure_groups_have_pools(kept.get("groups") or [])
+                    kept["groups"] = _ensure_groups_have_pools(
+                        kept.get("groups") or [],
+                        fetched_at=kept.get("fetched_at"),
+                    )
                     cached_accounts[alias] = kept
 
         cache_data["accounts"] = cached_accounts
@@ -4009,7 +4075,10 @@ def cmd_quota(args: argparse.Namespace) -> int:
         entry["tier"] = tier
         entry["tier_label"] = tier_label
         entry["tier_source"] = tier_source
-        entry["groups"] = _ensure_groups_have_pools(entry.get("groups") or [])
+        entry["groups"] = _ensure_groups_have_pools(
+            entry.get("groups") or [],
+            fetched_at=entry.get("fetched_at"),
+        )
         ordered_accounts.append(entry)
 
     ready_only = bool(getattr(args, "ready_only", False))
@@ -4021,7 +4090,11 @@ def cmd_quota(args: argparse.Namespace) -> int:
                 for item in ordered_accounts
                 if not item.get("disabled")
                 and (item.get("ok") or item.get("stale"))
-                and any(_is_bucket_ready(b) for g in item.get("groups", []) for b in g.get("buckets", []))
+                and any(
+                    _is_bucket_ready(b, fetched_at=item.get("fetched_at"))
+                    for g in item.get("groups", [])
+                    for b in g.get("buckets", [])
+                )
             ]
         else:
             ordered_accounts = [
@@ -4054,7 +4127,10 @@ def cmd_quota(args: argparse.Namespace) -> int:
             for item in ordered_accounts:
                 alias = item["alias"]
                 if item["ok"] or item.get("stale"):
-                    summary = "  ;  ".join(_format_quota_group_summary(g, now) for g in item.get("groups", []))
+                    summary = "  ;  ".join(
+                        _format_quota_group_summary(g, now, fetched_at=item.get("fetched_at"))
+                        for g in item.get("groups", [])
+                    )
                     tags: list[str] = []
                     if item.get("tier_label"):
                         tags.append(str(item["tier_label"]))
