@@ -4,7 +4,7 @@ import Testing
 
 @Suite("AgyAcctCore Tests")
 struct AgyAcctCoreTests {
-    @Test("Decodes account list JSON payload")
+    @Test("Decodes account list JSON payload with v0.3.0 fields and legacy defaults")
     func decodeAccounts() throws {
         let json = """
         [
@@ -15,25 +15,76 @@ struct AgyAcctCoreTests {
             "updated_display": "2026-12-05 20:00",
             "rt_hash": "abcd123456",
             "active": true,
-            "active_exact": true
+            "active_exact": true,
+            "note": "primary team seat",
+            "disabled": false,
+            "tier": "pro",
+            "tier_label": "Pro",
+            "tier_source": "hub"
+          },
+          {
+            "alias": "legacy",
+            "email": "legacy@example.com",
+            "updated_display": "2026-12-05 20:00",
+            "rt_hash": "efgh567890",
+            "active": false,
+            "active_exact": false
+          },
+          {
+            "alias": "future",
+            "email": "future@example.com",
+            "updated_display": "2026-12-05 20:00",
+            "rt_hash": "ijkl901234",
+            "active": false,
+            "active_exact": false,
+            "tier": "enterprise-next",
+            "disabled": true
           }
         ]
         """
         let items = try JSONDecoder().decode([AccountItem].self, from: Data(json.utf8))
-        #expect(items.count == 1)
+        #expect(items.count == 3)
         #expect(items[0].alias == "work")
         #expect(items[0].activeExact == true)
+        #expect(items[0].note == "primary team seat")
+        #expect(items[0].disabled == false)
+        #expect(items[0].tier == .pro)
+        #expect(items[0].tier.isPaid == true)
+        #expect(items[0].tierLabel == "Pro")
+        #expect(items[0].tierSource == "hub")
+
+        // Graceful decodeIfPresent defaults for pre-v0.3.0 payloads
+        #expect(items[1].note == "")
+        #expect(items[1].disabled == false)
+        #expect(items[1].tier == .unknown)
+        #expect(items[1].tier.isPaid == false)
+        #expect(items[1].tierSource == "none")
+
+        // Unknown tier string falls back cleanly to .unknown
+        #expect(items[2].tier == .unknown)
+        #expect(items[2].disabled == true)
     }
 
-    @Test("Decodes HostStatus with can_update_saved and SaveResult")
-    func decodeSaveAndUpdateFields() throws {
+    @Test("Decodes HostStatus Hub RPC fields, SaveResult, and UseRestartResult")
+    func decodeHostHubAndUseRestartFields() throws {
         let hostJson = """
         {
           "host": "local",
+          "os": "Darwin",
           "reachable": true,
           "active_email": "work@example.com",
           "rt_hash": "fresh12345",
-          "app2_runtime": "UI=work@example.com; running_pids=[123]",
+          "app2_runtime": "UI=old@example.com; running_pids=[123]",
+          "app2_pids": [123],
+          "ide_pids": [456],
+          "ide_version": "2.6.1",
+          "hub_pids": [789],
+          "live_hub_email": "old@example.com",
+          "live_hub_tier": "g1-pro-tier",
+          "live_hub_tier_name": "Google AI Pro",
+          "active_trajectories": 2,
+          "client_busy": true,
+          "identity_confirmed": false,
           "saved_alias": "work",
           "saved_rt_hash": "older67890",
           "can_update_saved": true,
@@ -45,6 +96,18 @@ struct AgyAcctCoreTests {
         #expect(st.savedAlias == "work")
         #expect(st.savedRtHash == "older67890")
         #expect(st.canUpdateSaved == true)
+        #expect(st.idePids == [456])
+        #expect(st.ideVersion == "2.6.1")
+        #expect(st.hubPids == [789])
+        #expect(st.liveHubEmail == "old@example.com")
+        #expect(st.liveHubTier == "g1-pro-tier")
+        #expect(st.liveHubTierName == "Google AI Pro")
+        #expect(st.activeTrajectories == 2)
+        #expect(st.clientBusy == true)
+        #expect(st.identityConfirmed == false)
+        #expect(st.hasRunningLocalClient == true)
+        #expect(st.hasLiveIdentityMismatch == true)
+        #expect(st.needsLocalAppReopen == true)
 
         let saveJson = """
         {"alias": "work", "email": "work@example.com", "rt_hash": "fresh12345", "updated": true}
@@ -53,9 +116,44 @@ struct AgyAcctCoreTests {
         #expect(sr.alias == "work")
         #expect(sr.rtHash == "fresh12345")
         #expect(sr.updated == true)
+
+        let restartStatuses = [
+            "restarted",
+            "not-running",
+            "skipped-active-agent",
+            "skipped-busy-hub",
+            "quit-failed",
+            "quit-timeout",
+            "not-requested",
+        ]
+        let l10n = L10n(language: .en)
+        for status in restartStatuses {
+            let restartJson = """
+            {
+              "host": "local",
+              "ok": \(status == "restarted" || status == "not-running" || status == "not-requested"),
+              "alias": "work",
+              "email": "work@example.com",
+              "credential_written": true,
+              "reopen_status": "\(status)",
+              "identity_confirmed": \(status == "restarted"),
+              "detail": "status=\(status)"
+            }
+            """
+            let res = try JSONDecoder().decode(UseRestartResult.self, from: Data(restartJson.utf8))
+            #expect(res.reopenStatus == status)
+            #expect(res.credentialWritten == true)
+            let formatted = l10n.reopenStatusMessage(res)
+            #expect(!formatted.text.isEmpty)
+            if status == "quit-failed" || status == "quit-timeout" || status == "skipped-busy-hub" || status == "skipped-active-agent" {
+                #expect(formatted.isError == true)
+            } else {
+                #expect(formatted.isError == false)
+            }
+        }
     }
 
-    @Test("Preserves prior reading when host becomes unreachable")
+    @Test("Preserves prior reading including Hub RPC fields when host becomes unreachable")
     func mergePreservesStaleState() {
         let previous = [
             HostStatus(
@@ -66,7 +164,11 @@ struct AgyAcctCoreTests {
                 reachable: true,
                 activeEmail: "work@example.com",
                 rtHash: "1122334455",
-                app2Runtime: "ssh_ls=not running"
+                app2Runtime: "ssh_ls=not running",
+                hubPids: [900],
+                liveHubEmail: "work@example.com",
+                liveHubTierName: "Pro",
+                identityConfirmed: true
             )
         ]
         let incoming = [
@@ -87,6 +189,9 @@ struct AgyAcctCoreTests {
         #expect(merged[0].stalePreserved == true)
         #expect(merged[0].activeEmail == "work@example.com")
         #expect(merged[0].rtHash == "1122334455")
+        #expect(merged[0].hubPids == [900])
+        #expect(merged[0].liveHubTierName == "Pro")
+        #expect(merged[0].identityConfirmed == true)
         #expect(merged[0].warnings == ["Connection timed out"])
     }
 
@@ -114,6 +219,7 @@ struct AgyAcctCoreTests {
         let env = [
             "HOME": tmpRoot.path,
             "XDG_CONFIG_HOME": tmpRoot.appendingPathComponent(".config").path,
+            "XDG_CACHE_HOME": tmpRoot.appendingPathComponent(".cache").path,
         ]
         let runner = CLIRunner(cliPath: cliPath, environmentOverrides: env)
         try await runner.initLocalConfig(selfHost: "local", hosts: ["local"])
@@ -131,11 +237,11 @@ struct AgyAcctCoreTests {
         #expect(statuses[0].reachable == true)
     }
 
-    @Test("Decodes QuotaReport with disabled bucket and error account")
+    @Test("Decodes QuotaReport with pool isolation, tier, note, disabled, and error account")
     func decodeQuotaReport() throws {
         let json = """
         {
-          "version": "0.2.0",
+          "version": "0.3.0",
           "generated_at": "2026-12-09T02:35:00Z",
           "accounts": [
             {
@@ -149,6 +255,11 @@ struct AgyAcctCoreTests {
               "error": null,
               "needs_login": false,
               "token_rotated": false,
+              "tier": "pro",
+              "tier_label": "Pro",
+              "tier_source": "inferred",
+              "note": "main coding",
+              "disabled": false,
               "groups": [
                 {
                   "name": "Gemini Models",
@@ -157,15 +268,28 @@ struct AgyAcctCoreTests {
                       "id": "gemini-weekly",
                       "name": "Weekly Limit Remaining",
                       "window": "weekly",
+                      "pool": "gemini-shared",
                       "remaining_fraction": 0.45,
-                      "reset_time": "2026-12-13T06:05:11Z"
+                      "reset_time": "2026-12-13T06:05:11Z",
+                      "ready": false
                     },
                     {
                       "id": "gemini-5h",
                       "name": "Five Hour Limit Remaining",
                       "window": "5h",
+                      "pool": "gemini-shared",
                       "remaining_fraction": 0.85,
-                      "reset_time": "2026-12-09T07:35:04Z"
+                      "reset_time": "2026-12-09T07:35:04Z",
+                      "ready": false
+                    },
+                    {
+                      "id": "gemini-argon-weekly",
+                      "name": "Argon Weekly",
+                      "window": "weekly",
+                      "pool": "gemini-dedicated",
+                      "remaining_fraction": 1.0,
+                      "reset_time": null,
+                      "ready": true
                     }
                   ]
                 },
@@ -176,13 +300,16 @@ struct AgyAcctCoreTests {
                       "id": "3p-weekly",
                       "name": "Weekly Limit Remaining",
                       "window": "weekly",
+                      "pool": "claude-gpt",
                       "remaining_fraction": 0.12,
-                      "reset_time": "2026-12-14T14:59:46Z"
+                      "reset_time": "2026-12-14T14:59:46Z",
+                      "ready": false
                     },
                     {
                       "id": "3p-5h",
                       "name": "Five Hour Limit Remaining",
                       "window": "5h",
+                      "pool": "claude-gpt",
                       "disabled": true,
                       "remaining_fraction": 1
                     }
@@ -203,13 +330,23 @@ struct AgyAcctCoreTests {
         }
         """
         let report = try JSONDecoder().decode(QuotaReport.self, from: Data(json.utf8))
-        #expect(report.version == "0.2.0")
+        #expect(report.version == "0.3.0")
         #expect(report.accounts.count == 2)
         let work = report.accounts[0]
         #expect(work.ok == true)
+        #expect(work.tier == .pro)
+        #expect(work.tierLabel == "Pro")
+        #expect(work.note == "main coding")
+        #expect(work.disabled == false)
         #expect(work.groups.count == 2)
         #expect(work.groups[0].shortName == "Gemini")
         #expect(work.groups[0].effectiveFraction == 0.45)
+        // Dedicated 100% Ready argon bucket MUST NOT mark shared Gemini as ready!
+        #expect(work.isGeminiReady == false)
+        #expect(work.isGeminiWeeklyReady == false)
+        #expect(work.geminiWeeklyBucket?.id == "gemini-weekly")
+        #expect(work.groups[0].dedicatedBuckets.count == 1)
+        #expect(work.groups[0].dedicatedBuckets[0].isDedicatedPool == true)
         #expect(work.groups[1].shortName == "Claude/GPT")
         #expect(work.groups[1].buckets[1].disabled == true)
         #expect(work.groups[1].effectiveFraction == 0.12)
@@ -217,6 +354,146 @@ struct AgyAcctCoreTests {
         let expired = report.accounts[1]
         #expect(expired.ok == false)
         #expect(expired.needsLogin == true)
+    }
+
+    @Test("Dedicated pool isolation handles explicit pool tag and argon/carbon id fallback")
+    func dedicatedPoolIsolation() {
+        // Case 1: Dedicated bucket has 0% with earlier reset, shared has 80% with later reset.
+        // Fallback detection by id (no pool string provided).
+        let carbonDepleted = QuotaBucket(
+            id: "gemini-carbon-weekly",
+            name: "Carbon Weekly",
+            window: "weekly",
+            pool: "",
+            remainingFraction: 0.0,
+            resetTime: "2026-12-26T01:00:00Z",
+            disabled: false,
+            description: "used"
+        )
+        let sharedHealthy = QuotaBucket(
+            id: "gemini-weekly",
+            name: "Weekly",
+            window: "weekly",
+            pool: "",
+            remainingFraction: 0.80,
+            resetTime: "2026-12-29T00:00:00Z",
+            disabled: false,
+            description: "used"
+        )
+        let argonReady = QuotaBucket(
+            id: "gemini-argon-weekly",
+            name: "Argon Weekly",
+            window: "weekly",
+            pool: "gemini-dedicated",
+            remainingFraction: 1.0,
+            resetTime: nil,
+            disabled: false,
+            description: ""
+        )
+
+        #expect(carbonDepleted.isDedicatedPool == true)
+        #expect(argonReady.isDedicatedPool == true)
+        #expect(sharedHealthy.isDedicatedPool == false)
+
+        // Separate dedicated-only group appears BEFORE shared Gemini group
+        let acctQuota = AccountQuota(
+            alias: "mixed_pool",
+            ok: true,
+            groups: [
+                QuotaGroup(name: "Gemini Carbon", buckets: [carbonDepleted]),
+                QuotaGroup(name: "Gemini Models", buckets: [argonReady, sharedHealthy]),
+            ]
+        )
+
+        #expect(acctQuota.geminiWeeklyBucket?.id == "gemini-weekly")
+        #expect(acctQuota.geminiEffectiveFraction == 0.80)
+        #expect(acctQuota.isGeminiReady == false)
+        #expect(acctQuota.isGeminiWeeklyReady == false)
+
+        let acct = makeAccount("mixed_pool", tier: .pro)
+        let now = ISO8601DateFormatter().date(from: "2026-12-26T00:00:00Z")!
+        #expect(switchMenuLabel(for: acct, quota: acctQuota, now: now) == "mixed_pool [Pro] · G 80% ↻3d 0h")
+    }
+
+    @Test("Decodes LocalStatsReport with Int/String/null days and formats metrics")
+    func decodeLocalStatsReport() throws {
+        let jsonIntDays = """
+        {
+          "version": "0.3.0",
+          "days": 7,
+          "generated_at": "2026-12-31T02:00:00Z",
+          "conversations_scanned": 12,
+          "generations_count": 85,
+          "total_input_tokens": 1200000,
+          "total_output_tokens": 150000,
+          "total_cache_read_tokens": 900000,
+          "cache_hit_rate": 0.4286,
+          "median_ttft_ms": 620.5,
+          "median_tok_per_sec": 92.4,
+          "models": [
+            {
+              "model": "gemini-3-pro",
+              "generations": 50,
+              "input_tokens": 800000,
+              "output_tokens": 100000,
+              "cache_read_tokens": 600000,
+              "median_ttft_ms": 580,
+              "median_tok_per_sec": 101.2
+            },
+            {
+              "model": "claude-sonnet",
+              "generations": 35,
+              "input_tokens": 400000,
+              "output_tokens": 50000,
+              "cache_read_tokens": 300000,
+              "median_ttft_ms": null,
+              "median_tok_per_sec": null
+            }
+          ]
+        }
+        """
+        let r1 = try JSONDecoder().decode(LocalStatsReport.self, from: Data(jsonIntDays.utf8))
+        #expect(r1.days == "7")
+        #expect(r1.conversationsScanned == 12)
+        #expect(r1.generationsCount == 85)
+        #expect(r1.totalTokens == 2_250_000)
+        #expect(r1.cacheHitPercent != nil)
+        #expect(abs((r1.cacheHitPercent ?? 0) - 42.86) < 0.01)
+        #expect(r1.models.count == 2)
+        #expect(r1.models[0].medianTtftMs == 580)
+        #expect(r1.models[1].medianTtftMs == nil)
+
+        let jsonAllDays = """
+        {
+          "version": "0.3.0",
+          "days": "all",
+          "generated_at": "2026-12-31T02:00:00Z",
+          "conversations_scanned": 0,
+          "generations_count": 0,
+          "total_input_tokens": 0,
+          "total_output_tokens": 0,
+          "total_cache_read_tokens": 0,
+          "cache_hit_rate": null,
+          "median_ttft_ms": null,
+          "median_tok_per_sec": null,
+          "models": []
+        }
+        """
+        let r2 = try JSONDecoder().decode(LocalStatsReport.self, from: Data(jsonAllDays.utf8))
+        #expect(r2.days == "all")
+        #expect(r2.cacheHitPercent == nil)
+
+        let jsonNullDays = """
+        {"version": "0.3.0", "days": null, "models": []}
+        """
+        let r3 = try JSONDecoder().decode(LocalStatsReport.self, from: Data(jsonNullDays.utf8))
+        #expect(r3.days == "all")
+
+        #expect(formatCompactTokenCount(850) == "850")
+        #expect(formatCompactTokenCount(12_500) == "12.5K")
+        #expect(formatCompactTokenCount(2_250_000) == "2.25M")
+        #expect(formatDurationMs(420.4) == "420 ms")
+        #expect(formatDurationMs(1550) == "1.55 s")
     }
 
     @Test("formatCountdown formats days, hours, minutes, and now")
@@ -297,14 +574,25 @@ struct AgyAcctCoreTests {
         #expect(notReadyAcct.isGeminiWeeklyReady == false)
     }
 
-    private func makeAccount(_ alias: String) -> AccountItem {
+    private func makeAccount(
+        _ alias: String,
+        tier: AccountTier = .unknown,
+        tierSource: String = "none",
+        note: String = "",
+        disabled: Bool = false
+    ) -> AccountItem {
         AccountItem(
             alias: alias,
             email: "\(alias)@example.com",
             updatedDisplay: "2026-12-26 00:00",
             rtHash: "h-\(alias)",
             active: false,
-            activeExact: false
+            activeExact: false,
+            note: note,
+            disabled: disabled,
+            tier: tier,
+            tierLabel: tier.displayLabel,
+            tierSource: tierSource
         )
     }
 
@@ -314,6 +602,7 @@ struct AgyAcctCoreTests {
         stale: Bool = false,
         needsLogin: Bool = false,
         error: String? = nil,
+        tier: AccountTier = .unknown,
         weeklyFraction: Double? = 0.5,
         weeklyReset: String? = "2026-12-28T00:00:00Z",
         weeklyDesc: String? = "You have used some of your weekly limit.",
@@ -329,6 +618,7 @@ struct AgyAcctCoreTests {
                     id: "gemini-weekly",
                     name: "Weekly Limit Remaining",
                     window: "weekly",
+                    pool: "gemini-shared",
                     remainingFraction: weeklyFraction,
                     resetTime: weeklyReset,
                     disabled: false,
@@ -341,6 +631,7 @@ struct AgyAcctCoreTests {
                 id: "gemini-5h",
                 name: "Five Hour Limit Remaining",
                 window: "5h",
+                pool: "gemini-shared",
                 remainingFraction: fiveHourFraction,
                 resetTime: "2026-12-27T05:00:00Z",
                 disabled: false,
@@ -358,6 +649,7 @@ struct AgyAcctCoreTests {
                             id: "3p-weekly",
                             name: "Weekly Limit Remaining",
                             window: "weekly",
+                            pool: "claude-gpt",
                             remainingFraction: claudeFraction,
                             resetTime: nil,
                             disabled: false,
@@ -376,11 +668,12 @@ struct AgyAcctCoreTests {
             stale: stale,
             error: error,
             needsLogin: needsLogin,
+            tier: tier,
             groups: groups
         )
     }
 
-    @Test("Gemini CD Soonest enforces 4-tier ordering and 0.3% rounding edge case")
+    @Test("Gemini CD Soonest (proFirst: false) enforces 4-tier ordering + disabled bottom + 0.3% rounding")
     func geminiCdSoonestFourTiers() {
         let aliases = [
             "t4_missing",
@@ -401,8 +694,9 @@ struct AgyAcctCoreTests {
             "t1_same_low_a",
             "t1_stale",
             "t3_zero_mid",
+            "t5_paused",
         ]
-        let accounts = aliases.map(makeAccount)
+        let accounts = aliases.map { makeAccount($0, disabled: $0 == "t5_paused") }
         let quotas: [String: AccountQuota] = [
             "t1_early_low": makeQuota(alias: "t1_early_low", weeklyFraction: 0.20, weeklyReset: "2026-12-27T01:00:00Z"),
             "t1_same_high": makeQuota(alias: "t1_same_high", weeklyFraction: 0.80, weeklyReset: "2026-12-28T00:00:00Z"),
@@ -421,9 +715,10 @@ struct AgyAcctCoreTests {
             "t4_login": makeQuota(alias: "t4_login", ok: false, needsLogin: true, error: "Please sign in"),
             "t4_no_reset": makeQuota(alias: "t4_no_reset", weeklyFraction: 0.50, weeklyReset: nil, weeklyDesc: "used"),
             "t4_no_weekly": makeQuota(alias: "t4_no_weekly", includeWeekly: false),
+            "t5_paused": makeQuota(alias: "t5_paused", weeklyFraction: 0.90, weeklyReset: "2026-12-26T00:05:00Z"),
         ]
 
-        let sorted = sortAccounts(accounts, quotaByAlias: quotas, mode: .geminiCdSoonest, readyOnly: false)
+        let sorted = sortAccounts(accounts, quotaByAlias: quotas, mode: .geminiCdSoonest, readyOnly: false, proFirst: false)
         #expect(sorted.map(\.alias) == [
             "t1_early_low",
             "t1_same_high",
@@ -443,43 +738,147 @@ struct AgyAcctCoreTests {
             "t4_missing",
             "t4_no_reset",
             "t4_no_weekly",
+            "t5_paused",
         ])
 
-        // Hosts Switch menu uses readyOnly: false so all accounts remain selectable,
-        // while Accounts tab readyOnly: true hides non-Ready accounts.
-        let readyFiltered = sortAccounts(accounts, quotaByAlias: quotas, mode: .geminiCdSoonest, readyOnly: true)
+        let readyFiltered = sortAccounts(accounts, quotaByAlias: quotas, mode: .geminiCdSoonest, readyOnly: true, proFirst: false)
         #expect(readyFiltered.count < sorted.count)
         #expect(readyFiltered.contains { $0.alias == "t2_ready_a" })
         #expect(!readyFiltered.contains { $0.alias == "t4_err" })
+        #expect(!readyFiltered.contains { $0.alias == "t5_paused" })
     }
 
-    @Test("Sort modes and UserDefaults persistence work in isolated suite")
+    @Test("Pro First + Gemini CD Soonest enforces exact 7-tier ordering")
+    func geminiCdSoonestProFirstSevenTiers() {
+        let accounts: [AccountItem] = [
+            makeAccount("t7_disabled_pro", tier: .pro, disabled: true),
+            makeAccount("t6_err_pro", tier: .pro),
+            makeAccount("t6_nan_free", tier: .free),
+            makeAccount("t5_zero_same_free", tier: .free),
+            makeAccount("t5_zero_same_pro", tier: .pro),
+            makeAccount("t5_zero_earlier_free", tier: .free),
+            makeAccount("t4_free_ready", tier: .free),
+            makeAccount("t3_free_active_soon", tier: .free),
+            makeAccount("t3_unknown_active_late", tier: .unknown),
+            makeAccount("t2_ultra_ready", tier: .ultra),
+            makeAccount("t2_pro_ready", tier: .pro),
+            makeAccount("t1_pro_late", tier: .pro),
+            makeAccount("t1_ultra_early", tier: .ultra),
+        ]
+
+        let quotas: [String: AccountQuota] = [
+            "t1_ultra_early": makeQuota(alias: "t1_ultra_early", tier: .ultra, weeklyFraction: 0.40, weeklyReset: "2026-12-27T01:00:00Z"),
+            "t1_pro_late": makeQuota(alias: "t1_pro_late", tier: .pro, weeklyFraction: 0.80, weeklyReset: "2026-12-29T00:00:00Z"),
+            "t2_pro_ready": makeQuota(alias: "t2_pro_ready", tier: .pro, weeklyFraction: 1.0, weeklyReset: nil, weeklyDesc: ""),
+            "t2_ultra_ready": makeQuota(alias: "t2_ultra_ready", tier: .ultra, weeklyFraction: 1.0, weeklyReset: nil, weeklyDesc: ""),
+            "t3_free_active_soon": makeQuota(alias: "t3_free_active_soon", tier: .free, weeklyFraction: 0.50, weeklyReset: "2026-12-26T02:00:00Z"),
+            "t3_unknown_active_late": makeQuota(alias: "t3_unknown_active_late", tier: .unknown, weeklyFraction: 0.90, weeklyReset: "2026-12-28T00:00:00Z"),
+            "t4_free_ready": makeQuota(alias: "t4_free_ready", tier: .free, weeklyFraction: 1.0, weeklyReset: nil, weeklyDesc: ""),
+            "t5_zero_earlier_free": makeQuota(alias: "t5_zero_earlier_free", tier: .free, weeklyFraction: 0.003, weeklyReset: "2026-12-26T06:00:00Z"),
+            "t5_zero_same_free": makeQuota(alias: "t5_zero_same_free", tier: .free, weeklyFraction: 0.0, weeklyReset: "2026-12-27T12:00:00Z"),
+            "t5_zero_same_pro": makeQuota(alias: "t5_zero_same_pro", tier: .pro, weeklyFraction: 0.0, weeklyReset: "2026-12-27T12:00:00Z"),
+            "t6_err_pro": makeQuota(alias: "t6_err_pro", ok: false, error: "timeout", tier: .pro),
+            "t6_nan_free": makeQuota(alias: "t6_nan_free", tier: .free, weeklyFraction: .nan, weeklyReset: "2026-12-26T01:00:00Z"),
+            "t7_disabled_pro": makeQuota(alias: "t7_disabled_pro", tier: .pro, weeklyFraction: 0.99, weeklyReset: "2026-12-26T00:01:00Z"),
+        ]
+
+        let sorted = sortAccounts(accounts, quotaByAlias: quotas, mode: .geminiCdSoonest, readyOnly: false, proFirst: true)
+        #expect(sorted.map(\.alias) == [
+            "t1_ultra_early",
+            "t1_pro_late",
+            "t2_pro_ready",
+            "t2_ultra_ready",
+            "t3_free_active_soon",
+            "t3_unknown_active_late",
+            "t4_free_ready",
+            "t5_zero_earlier_free",
+            "t5_zero_same_pro",
+            "t5_zero_same_free",
+            "t6_err_pro",
+            "t6_nan_free",
+            "t7_disabled_pro",
+        ])
+    }
+
+    @Test("Pro First and disabled ordering apply to name, geminiReady, gemini, and claude modes")
+    func proFirstAndDisabledInOtherModes() {
+        let accounts = [
+            makeAccount("a_free", tier: .free, note: "sandbox"),
+            makeAccount("b_paused_pro", tier: .pro, disabled: true),
+            makeAccount("c_pro", tier: .pro, note: "production"),
+            makeAccount("d_ultra", tier: .ultra),
+        ]
+        let quotas: [String: AccountQuota] = [
+            "a_free": makeQuota(alias: "a_free", tier: .free, weeklyFraction: 1.0, weeklyReset: nil, weeklyDesc: "", claudeFraction: 1.0),
+            "b_paused_pro": makeQuota(alias: "b_paused_pro", tier: .pro, weeklyFraction: 1.0, weeklyReset: nil, weeklyDesc: "", claudeFraction: 1.0),
+            "c_pro": makeQuota(alias: "c_pro", tier: .pro, weeklyFraction: 0.40, fiveHourFraction: 0.70, fiveHourDesc: "used 5h", claudeFraction: 0.90),
+            "d_ultra": makeQuota(alias: "d_ultra", tier: .ultra, weeklyFraction: 0.80, fiveHourFraction: 0.80, fiveHourDesc: "used 5h", claudeFraction: 0.50),
+        ]
+
+        #expect(sortAccounts(accounts, quotaByAlias: quotas, mode: .name, proFirst: true).map(\.alias) == ["c_pro", "d_ultra", "a_free", "b_paused_pro"])
+        #expect(sortAccounts(accounts, quotaByAlias: quotas, mode: .gemini, proFirst: true).map(\.alias) == ["d_ultra", "c_pro", "a_free", "b_paused_pro"])
+        #expect(sortAccounts(accounts, quotaByAlias: quotas, mode: .claude, proFirst: true).map(\.alias) == ["c_pro", "d_ultra", "a_free", "b_paused_pro"])
+        #expect(sortAccounts(accounts, quotaByAlias: quotas, mode: .geminiReady, proFirst: true).map(\.alias) == ["d_ultra", "c_pro", "a_free", "b_paused_pro"])
+
+        // Live search filters by alias, email, and note
+        #expect(sortAccounts(accounts, quotaByAlias: quotas, mode: .name, proFirst: true, searchQuery: "production").map(\.alias) == ["c_pro"])
+        #expect(sortAccounts(accounts, quotaByAlias: quotas, mode: .name, proFirst: true, searchQuery: "a_free@").map(\.alias) == ["a_free"])
+
+        // Group summary excludes paused accounts from ready & avg weekly %
+        let summary = computeAccountGroupSummary(accounts: accounts, quotaByAlias: quotas)
+        #expect(summary.ultraCount == 1)
+        #expect(summary.proCount == 2)
+        #expect(summary.freeCount == 1)
+        #expect(summary.pausedCount == 1)
+        #expect(summary.readyCount == 1) // only a_free (b_paused_pro is disabled)
+        #expect(summary.avgWeeklyPercent == 73) // mean of 1.0, 0.4, 0.8 = 0.7333 -> 73%
+    }
+
+    @Test("AppState preferences persist in-memory without touching ~/Library/Preferences")
     @MainActor
-    func sortPersistenceAndAllModes() {
-        let suiteName = "io.github.agy-acct.tests.\(UUID().uuidString)"
-        guard let defaults = UserDefaults(suiteName: suiteName) else {
-            Issue.record("Failed to create isolated UserDefaults suite")
-            return
-        }
-        defer { defaults.removePersistentDomain(forName: suiteName) }
+    func preferencesPersistenceWithoutDiskPlist() {
+        let prefsDir = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Preferences")
+        let beforePlists = Set(
+            ((try? FileManager.default.contentsOfDirectory(atPath: prefsDir.path)) ?? [])
+                .filter { $0.hasPrefix("io.github.agy-acct.tests.") && $0.hasSuffix(".plist") }
+        )
 
-        // Default when unset is .name
-        #expect(AccountSortMode.load(from: defaults) == .name)
+        let store = InMemoryPreferencesStore()
 
-        let state1 = AppState(cliPath: nil, userDefaults: defaults)
+        // Default when unset: .name, proFirst = true, privacyMode = false, language = .en
+        #expect(AccountSortMode.load(from: store) == .name)
+
+        let state1 = AppState(cliPath: nil, preferences: store)
         #expect(state1.accountSort == .name)
+        #expect(state1.proFirst == true)
+        #expect(state1.privacyMode == false)
+        #expect(state1.language == .en)
+        #expect(state1.quotaWindowFocus == .all)
+
         state1.accountSort = .geminiCdSoonest
-        #expect(defaults.string(forKey: AccountSortMode.defaultsKey) == "cd")
+        state1.proFirst = false
+        state1.privacyMode = true
+        state1.language = .zhHant
+        state1.quotaWindowFocus = .weekly
 
-        // New AppState instance restores last chosen sort mode
-        let state2 = AppState(cliPath: nil, userDefaults: defaults)
+        #expect(store.string(forKey: AccountSortMode.defaultsKey) == "cd")
+        #expect(store.bool(forKey: AppState.proFirstDefaultsKey) == false)
+        #expect(store.bool(forKey: AppState.privacyModeDefaultsKey) == true)
+        #expect(store.string(forKey: AppLanguage.defaultsKey) == "zh-Hant")
+
+        // New AppState instance restores all persisted choices
+        let state2 = AppState(cliPath: nil, preferences: store)
         #expect(state2.accountSort == .geminiCdSoonest)
+        #expect(state2.proFirst == false)
+        #expect(state2.privacyMode == true)
+        #expect(state2.language == .zhHant)
+        #expect(state2.quotaWindowFocus == .weekly)
 
-        // Unknown stored value falls back cleanly to .name
-        defaults.set("unknown-sort-mode", forKey: AccountSortMode.defaultsKey)
-        #expect(AccountSortMode.load(from: defaults) == .name)
+        // Unknown stored sort value falls back cleanly to .name
+        store.set("unknown-sort-mode", forKey: AccountSortMode.defaultsKey)
+        #expect(AccountSortMode.load(from: store) == .name)
 
-        // Verify AppState.sortedAccounts applies sort without hiding when readyOnly == false
+        // Verify AppState.sortedAccounts works across all modes
         state2.accounts = [makeAccount("b_used"), makeAccount("a_ready"), makeAccount("c_claude")]
         state2.quotaByAlias = [
             "b_used": makeQuota(alias: "b_used", weeklyFraction: 0.40, weeklyReset: "2026-12-27T01:00:00Z", claudeFraction: 0.20),
@@ -495,15 +894,23 @@ struct AgyAcctCoreTests {
         #expect(state2.sortedAccounts(readyOnly: false).map(\.alias) == ["a_ready", "c_claude", "b_used"])
         state2.accountSort = .name
         #expect(state2.sortedAccounts(readyOnly: false).map(\.alias) == ["a_ready", "b_used", "c_claude"])
+
+        // Defect 5 regression check: ZERO new plist files created in ~/Library/Preferences/
+        let afterPlists = Set(
+            ((try? FileManager.default.contentsOfDirectory(atPath: prefsDir.path)) ?? [])
+                .filter { $0.hasPrefix("io.github.agy-acct.tests.") && $0.hasSuffix(".plist") }
+        )
+        #expect(afterPlists.subtracting(beforePlists).isEmpty)
     }
 
-    @Test("switchMenuLabel shows Gemini weekly countdown and handles Ready/depleted/error states")
+    @Test("switchMenuLabel shows tier badge, weekly CD, and respects privacyMode")
     func switchMenuLabelFormatting() {
         let now = ISO8601DateFormatter().date(from: "2026-12-26T00:00:00Z")!
 
-        let activeAcct = makeAccount("work")
+        let activeAcct = makeAccount("work", tier: .pro)
         let activeQuota = makeQuota(
             alias: "work",
+            tier: .pro,
             weeklyFraction: 0.83,
             weeklyReset: "2026-12-30T11:30:00Z",
             weeklyDesc: "used",
@@ -511,11 +918,12 @@ struct AgyAcctCoreTests {
             fiveHourDesc: "",
             claudeFraction: 1.0
         )
-        #expect(switchMenuLabel(for: activeAcct, quota: activeQuota, now: now) == "work · G 83% ↻4d 11h · C 100%")
+        #expect(switchMenuLabel(for: activeAcct, quota: activeQuota, now: now) == "work [Pro] · G 83% ↻4d 11h · C 100%")
 
-        let readyAcct = makeAccount("fresh")
-        let readyQuota = makeQuota(
-            alias: "fresh",
+        let ultraAcct = makeAccount("max", tier: .ultra)
+        let ultraQuota = makeQuota(
+            alias: "max",
+            tier: .ultra,
             weeklyFraction: 1.0,
             weeklyReset: "2027-01-02T00:00:00Z",
             weeklyDesc: "",
@@ -523,7 +931,20 @@ struct AgyAcctCoreTests {
             fiveHourDesc: "",
             claudeFraction: 0.42
         )
-        #expect(switchMenuLabel(for: readyAcct, quota: readyQuota, now: now) == "fresh · G 100% (Ready) · C 42%")
+        #expect(switchMenuLabel(for: ultraAcct, quota: ultraQuota, now: now) == "max [Ultra] · G 100% (Ready) · C 42%")
+
+        let freeAcct = makeAccount("fresh", tier: .free)
+        let readyQuota = makeQuota(
+            alias: "fresh",
+            tier: .free,
+            weeklyFraction: 1.0,
+            weeklyReset: "2027-01-02T00:00:00Z",
+            weeklyDesc: "",
+            fiveHourFraction: 1.0,
+            fiveHourDesc: "",
+            claudeFraction: 0.42
+        )
+        #expect(switchMenuLabel(for: freeAcct, quota: readyQuota, now: now) == "fresh · G 100% (Ready) · C 42%")
 
         let weeklyReady5hUsedAcct = makeAccount("mixed")
         let weeklyReady5hUsedQuota = makeQuota(
@@ -559,10 +980,12 @@ struct AgyAcctCoreTests {
         )
         #expect(switchMenuLabel(for: pastResetAcct, quota: pastResetQuota, now: now) == "due · G 50% ↻now · C 100%")
 
-        let errAcct = makeAccount("broken")
+        let errAcct = makeAccount("broken", tier: .pro)
         let errQuota = makeQuota(alias: "broken", ok: false, needsLogin: true, error: "Please sign in")
-        #expect(switchMenuLabel(for: errAcct, quota: errQuota, now: now) == "broken (broken@example.com)")
-        #expect(switchMenuLabel(for: errAcct, quota: nil, now: now) == "broken (broken@example.com)")
+        #expect(switchMenuLabel(for: errAcct, quota: errQuota, now: now, privacyMode: false) == "broken [Pro] (broken@example.com)")
+        #expect(switchMenuLabel(for: errAcct, quota: errQuota, now: now, privacyMode: true) == "broken [Pro]")
+        #expect(switchMenuLabel(for: makeAccount("plain"), quota: nil, now: now, privacyMode: true) == "plain")
+        #expect(switchMenuLabel(for: makeAccount("paused", disabled: true), quota: nil, now: now, privacyMode: true) == "paused [Paused]")
     }
 
     @Test("QuotaBucket rejects non-finite fractions and trims whitespace resetTime")
@@ -624,5 +1047,99 @@ struct AgyAcctCoreTests {
             description: "used"
         )
         #expect(nanoResetBucket.resetDate != nil)
+    }
+
+    @Test("FileChangePoller detects file creation and atomic replacement and stops cleanly")
+    @MainActor
+    func fileChangePollerDetectsAtomicUpdates() throws {
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("agy-acct-poller-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let quotaURL = tmpDir.appendingPathComponent("quota.json")
+        let metaURL = tmpDir.appendingPathComponent(".meta.json")
+
+        var events: [Set<WatchedFileKind>] = []
+        let poller = FileChangePoller(
+            paths: [.quota: quotaURL.path, .meta: metaURL.path],
+            intervalSeconds: 60.0
+        ) { changed in
+            events.append(changed)
+        }
+
+        poller.start()
+        #expect(poller.isRunning == true)
+
+        // Initial check with no change emits nothing
+        poller.checkOnce()
+        #expect(events.isEmpty)
+
+        // Atomic write of quota.json
+        let tmpQuota = tmpDir.appendingPathComponent("quota.json.tmp")
+        try Data("{\"v\":1}".utf8).write(to: tmpQuota)
+        try FileManager.default.moveItem(at: tmpQuota, to: quotaURL)
+        poller.checkOnce()
+        #expect(events.count == 1)
+        #expect(events[0] == [.quota])
+
+        // Atomic write of .meta.json
+        try Data("{\"work\":{\"note\":\"hi\"}}".utf8).write(to: metaURL)
+        poller.checkOnce()
+        #expect(events.count == 2)
+        #expect(events[1] == [.meta])
+
+        poller.stop()
+        #expect(poller.isRunning == false)
+    }
+
+    @Test("Resetting Tier to Auto overrides stale manual tier cached in quotaByAlias")
+    @MainActor
+    func staleQuotaManualTierReconciliation() {
+        // Stale cached quota still has manual Ultra while fresh AccountItem from list --json is inferred Pro.
+        let freshAccount = makeAccount("work", tier: .pro, tierSource: "inferred", note: "updated", disabled: false)
+        let staleQuota = AccountQuota(
+            alias: "work",
+            email: "work@example.com",
+            ok: true,
+            tier: .ultra,
+            tierLabel: "Ultra",
+            tierSource: "manual",
+            note: "old",
+            disabled: true,
+            groups: []
+        )
+
+        #expect(effectiveTier(account: freshAccount, quota: staleQuota) == .pro)
+        #expect(effectiveTierLabel(account: freshAccount, quota: staleQuota) == "Pro")
+
+        // Also handles clearing manual override when fresh AccountItem has no inferred tier (.unknown / "none")
+        let unknownFresh = makeAccount("fresh", tier: .unknown, tierSource: "none")
+        let staleManualUnknown = AccountQuota(
+            alias: "fresh",
+            ok: true,
+            tier: .ultra,
+            tierLabel: "Ultra",
+            tierSource: "manual"
+        )
+        #expect(effectiveTier(account: unknownFresh, quota: staleManualUnknown) == .unknown)
+
+        // AppState.reconcileQuotaMetadata updates cached quotaByAlias metadata without live network calls
+        let state = AppState(cliPath: nil, preferences: InMemoryPreferencesStore())
+        state.quotaByAlias["work"] = staleQuota
+        state.reconcileQuotaMetadata(from: [freshAccount])
+        let reconciled = state.quotaByAlias["work"]
+        #expect(reconciled?.tier == .pro)
+        #expect(reconciled?.tierSource == "inferred")
+        #expect(reconciled?.note == "updated")
+        #expect(reconciled?.disabled == false)
+
+        // HostStatus conciseHubTierLabel shortens verbose Hub tier names cleanly
+        let ultraHost = HostStatus(host: "local", liveHubTier: "g1-ultra-tier", liveHubTierName: "Google AI Ultra")
+        let proHost = HostStatus(host: "local", liveHubTier: "g1-pro-tier", liveHubTierName: "Google AI Pro")
+        let freeHost = HostStatus(host: "local", liveHubTier: "free-tier", liveHubTierName: "Standard Free Plan")
+        #expect(ultraHost.conciseHubTierLabel == "Ultra")
+        #expect(proHost.conciseHubTierLabel == "Pro")
+        #expect(freeHost.conciseHubTierLabel == "Free")
     }
 }

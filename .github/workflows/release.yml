@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag to build and publish (e.g. v0.1.0)"
+        description: "Release tag to build and publish (e.g. v0.3.0)"
         required: true
         type: string
 
@@ -52,7 +52,17 @@ jobs:
           cat > dist/RELEASE_NOTES.md <<EOF
           ## AgyAcct ${TAG}
 
-          Multi-account switcher CLI and native macOS menu bar app for Antigravity CLI (\`agy\`) and Antigravity 2.0.
+          Multi-account switcher CLI, quota monitor, offline usage stats, and native macOS menu bar app for Antigravity CLI (\`agy\`), \`Antigravity.app\`, and \`Antigravity IDE\` (\`>= 2.6\`).
+
+          ### Install via Homebrew Cask (macOS — App + CLI)
+          Installs both \`AgyAcct.app\` and the \`agy-acct\` CLI on your \`PATH\`:
+
+          \`\`\`bash
+          brew tap chilung-cgu/tap https://github.com/chilung-cgu/agy-acct.git
+          brew install --cask chilung-cgu/tap/agy-acct
+          # Optional: skip macOS Gatekeeper quarantine on install
+          # brew install --cask --no-quarantine chilung-cgu/tap/agy-acct
+          \`\`\`
 
           ### Downloads
           - **\`AgyAcct-${TAG}-macos-universal.dmg\`** / **\`.zip\`** — Native macOS 14+ Menu Bar App (Apple Silicon + Intel Universal Binary, bundles the \`agy-acct\` CLI inside the app bundle).
@@ -60,7 +70,7 @@ jobs:
           - **\`SHA256SUMS.txt\`** — SHA-256 checksums for all release archives.
 
           ### First-Launch Note (macOS Gatekeeper)
-          \`AgyAcct.app\` is ad-hoc signed rather than notarized with a paid Apple Developer ID. After dragging \`AgyAcct.app\` to \`/Applications\`, remove the quarantine attribute once before opening:
+          \`AgyAcct.app\` is ad-hoc signed rather than notarized with a paid Apple Developer ID. After installing via DMG/ZIP (or Homebrew without \`--no-quarantine\`), remove the quarantine attribute once before opening:
 
           \`\`\`bash
           xattr -dr com.apple.quarantine /Applications/AgyAcct.app

@@ -1,13 +1,24 @@
 import AgyAcctCore
 import AppKit
 import SwiftUI
+import UniformTypeIdentifiers
 
 enum MainTab: String, CaseIterable, Identifiable {
-    case hosts = "Hosts"
-    case accounts = "Accounts"
-    case settings = "Settings"
+    case hosts
+    case accounts
+    case stats
+    case settings
 
     var id: String { rawValue }
+
+    func title(_ l10n: L10n) -> String {
+        switch self {
+        case .hosts: return l10n.tabHosts
+        case .accounts: return l10n.tabAccounts
+        case .stats: return l10n.tabStats
+        case .settings: return l10n.tabSettings
+        }
+    }
 }
 
 struct VisualEffectBackground: NSViewRepresentable {
@@ -36,6 +47,9 @@ final class PopoverFormModel {
     var newAlias: String = ""
     var restorePrevOnAdd: Bool = true
     var confirmDeleteAlias: String? = nil
+    var editingNoteAlias: String? = nil
+    var editingNoteText: String = ""
+    var searchQuery: String = ""
     var newHostName: String = ""
     var newHostSshTarget: String = ""
     var showAddAccount: Bool = false
@@ -45,8 +59,13 @@ final class PopoverFormModel {
 struct PopoverRootView: View {
     @Bindable var state: AppState
     @Bindable var form: PopoverFormModel
+    @Bindable var launchAtLogin: LaunchAtLoginController
     let onClose: () -> Void
     let onQuit: () -> Void
+    var onModalWillBegin: () -> Void = {}
+    var onModalDidEnd: () -> Void = {}
+
+    private var l10n: L10n { state.l10n }
 
     var body: some View {
         ZStack {
@@ -60,9 +79,10 @@ struct PopoverRootView: View {
 
                 Picker("", selection: $form.selectedTab) {
                     ForEach(MainTab.allCases) { tab in
-                        Text(tab.rawValue).tag(tab)
+                        Text(tab.title(l10n)).tag(tab)
                     }
                 }
+                .labelsHidden()
                 .pickerStyle(.segmented)
 
                 Group {
@@ -71,6 +91,8 @@ struct PopoverRootView: View {
                         hostsTab
                     case .accounts:
                         accountsTab
+                    case .stats:
+                        statsTab
                     case .settings:
                         settingsTab
                     }
@@ -92,10 +114,15 @@ struct PopoverRootView: View {
         }
         .onChange(of: form.selectedTab) { _, tab in
             if tab == .settings {
+                launchAtLogin.refresh()
                 Task { await state.scanSsh() }
+            } else if tab == .stats {
+                Task { await state.loadLocalStats(force: false) }
             }
         }
     }
+
+    // MARK: - Header & Banner
 
     private var headerBar: some View {
         HStack(spacing: 8) {
@@ -107,13 +134,15 @@ struct PopoverRootView: View {
                 Text("agy-acct")
                     .font(.headline)
                 if let updated = state.lastUpdated {
-                    Text("v\(state.appVersion) · Updated \(updated.formatted(date: .omitted, time: .shortened))")
+                    Text("v\(state.appVersion) · \(l10n.subtitleUpdated(updated.formatted(date: .omitted, time: .shortened)))")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
+                        .lineLimit(1)
                 } else {
-                    Text("v\(state.appVersion) · Antigravity Switcher")
+                    Text("v\(state.appVersion) · \(l10n.subtitleDefault)")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
+                        .lineLimit(1)
                 }
             }
 
@@ -123,21 +152,23 @@ struct PopoverRootView: View {
                 Button {
                     NSWorkspace.shared.open(release.url)
                 } label: {
-                    Label("Update \(release.tag)", systemImage: "arrow.down.circle.fill")
+                    Label(l10n.updateBadge(release.tag), systemImage: "arrow.down.circle.fill")
                         .font(.caption2.weight(.semibold))
+                        .lineLimit(1)
                         .padding(.horizontal, 7)
                         .padding(.vertical, 3)
                         .background(Capsule().fill(Color.accentColor.opacity(0.18)))
                 }
                 .buttonStyle(.borderless)
+                .fixedSize()
                 .help("Open GitHub release \(release.tag)")
             }
 
             Menu {
-                Button("Sync Accounts") {
+                Button(l10n.syncAccounts) {
                     Task { await state.syncAll(withScript: false) }
                 }
-                Button("Sync Script & Accounts") {
+                Button(l10n.syncScriptAndAccounts) {
                     Task { await state.syncAll(withScript: true) }
                 }
             } label: {
@@ -145,7 +176,7 @@ struct PopoverRootView: View {
             }
             .menuStyle(.borderlessButton)
             .fixedSize()
-            .help("Sync to remote hosts")
+            .help(l10n.helpSync)
             .disabled(state.isLoading || state.busyTarget != nil)
 
             Button {
@@ -160,7 +191,7 @@ struct PopoverRootView: View {
                 }
             }
             .buttonStyle(.borderless)
-            .help("Refresh all hosts")
+            .help(l10n.helpRefreshHosts)
             .disabled(state.isLoading)
 
             Button {
@@ -170,7 +201,7 @@ struct PopoverRootView: View {
                     .foregroundStyle(.secondary)
             }
             .buttonStyle(.borderless)
-            .help("Quit AgyAcct")
+            .help(l10n.helpQuit)
         }
     }
 
@@ -205,9 +236,10 @@ struct PopoverRootView: View {
         VStack(spacing: 10) {
             if !state.accounts.isEmpty {
                 HStack(spacing: 8) {
-                    Text("Switch All")
+                    Text(l10n.switchAll)
                         .font(.caption)
                         .foregroundStyle(.secondary)
+                        .fixedSize()
 
                     Picker("", selection: $form.bulkAlias) {
                         ForEach(switchMenuAccounts) { acct in
@@ -217,7 +249,7 @@ struct PopoverRootView: View {
                     .labelsHidden()
                     .frame(maxWidth: .infinity)
 
-                    Button("Apply") {
+                    Button(l10n.apply) {
                         let target = form.bulkAlias.isEmpty ? (switchMenuAccounts.first?.alias ?? "") : form.bulkAlias
                         guard !target.isEmpty else { return }
                         Task { await state.switchAllHosts(to: target) }
@@ -233,9 +265,9 @@ struct PopoverRootView: View {
             if state.hostStatuses.isEmpty && !state.isLoading {
                 Spacer()
                 ContentUnavailableView(
-                    "No Host Data",
+                    l10n.noHostDataTitle,
                     systemImage: "desktopcomputer",
-                    description: Text("Click Refresh or add an account in the Accounts tab.")
+                    description: Text(l10n.noHostDataDesc)
                 )
                 Spacer()
             } else {
@@ -250,6 +282,22 @@ struct PopoverRootView: View {
         }
     }
 
+    private func displayedHostIdentity(_ email: String?, fallbackAlias: String?) -> String {
+        guard let email = email?.trimmingCharacters(in: .whitespacesAndNewlines), !email.isEmpty else {
+            return l10n.signedOut
+        }
+        if state.privacyMode {
+            if let alias = fallbackAlias, !alias.isEmpty {
+                return alias
+            }
+            if let matched = state.aliasForEmail(email) {
+                return matched
+            }
+            return l10n.signedInHidden
+        }
+        return email
+    }
+
     private func hostCard(_ host: HostStatus) -> some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 6) {
@@ -259,17 +307,20 @@ struct PopoverRootView: View {
 
                 Text(host.host)
                     .font(.subheadline.weight(.semibold))
+                    .lineLimit(1)
 
-                Text(host.sshTarget == nil ? "THIS MAC" : "SSH")
+                Text(host.sshTarget == nil ? l10n.badgeThisMac : "SSH")
                     .font(.caption2.weight(.medium))
+                    .lineLimit(1)
                     .padding(.horizontal, 5)
                     .padding(.vertical, 1)
                     .background(Capsule().fill(Color.secondary.opacity(0.16)))
 
                 if host.stalePreserved {
-                    Text("CACHED")
+                    Text(l10n.badgeCached)
                         .font(.caption2.weight(.medium))
                         .foregroundStyle(.orange)
+                        .lineLimit(1)
                         .padding(.horizontal, 5)
                         .padding(.vertical, 1)
                         .background(Capsule().fill(Color.orange.opacity(0.15)))
@@ -286,7 +337,12 @@ struct PopoverRootView: View {
                                 Button {
                                     Task { await state.switchHost(host.host, to: acct.alias) }
                                 } label: {
-                                    let labelText = switchMenuLabel(for: acct, quota: state.quotaByAlias[acct.alias], now: context.date)
+                                    let labelText = switchMenuLabel(
+                                        for: acct,
+                                        quota: state.quotaByAlias[acct.alias],
+                                        now: context.date,
+                                        privacyMode: state.privacyMode
+                                    )
                                     if host.activeEmail?.lowercased() == acct.email.lowercased() && host.rtHash == acct.rtHash {
                                         Label(labelText, systemImage: "checkmark")
                                     } else {
@@ -295,7 +351,7 @@ struct PopoverRootView: View {
                                 }
                             }
                         } label: {
-                            Text("Switch")
+                            Text(l10n.switchButton)
                                 .font(.caption)
                         }
                         .menuStyle(.borderlessButton)
@@ -304,8 +360,9 @@ struct PopoverRootView: View {
                 }
             }
 
-            HStack {
-                Text(host.activeEmail ?? "(signed out)")
+            // Credential row (what is written on disk / Keychain)
+            HStack(spacing: 6) {
+                Text(displayedHostIdentity(host.activeEmail, fallbackAlias: host.savedAlias))
                     .font(.callout)
                     .lineLimit(1)
                     .truncationMode(.middle)
@@ -315,8 +372,22 @@ struct PopoverRootView: View {
                     .foregroundStyle(.secondary)
             }
 
-            if !host.app2Runtime.isEmpty {
-                Text(host.app2Runtime)
+            // Honest separate live client status pills (Hub Verified vs Unconfirmed, Busy guard)
+            if host.hasRunningLocalClient || host.clientBusy || host.identityConfirmed {
+                hostStatusPillsRow(host)
+            }
+
+            if host.hasLiveIdentityMismatch, let liveEmail = host.effectiveLiveEmail {
+                let shownLive = displayedHostIdentity(liveEmail, fallbackAlias: state.aliasForEmail(liveEmail))
+                Text(l10n.liveClientMismatch(shownLive))
+                    .font(.caption2)
+                    .foregroundStyle(.orange)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+            }
+
+            if let runtimeLine = hostRuntimeSummary(host), !runtimeLine.isEmpty {
+                Text(runtimeLine)
                     .font(.caption2)
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
@@ -324,7 +395,7 @@ struct PopoverRootView: View {
             }
 
             ForEach(host.warnings, id: \.self) { warn in
-                Text("Warning: \(warn)")
+                Text(l10n.warningPrefix(warn))
                     .font(.caption2)
                     .foregroundStyle(.red)
                     .fixedSize(horizontal: false, vertical: true)
@@ -338,7 +409,7 @@ struct PopoverRootView: View {
             }
 
             if host.sshTarget == nil && host.canUpdateSaved {
-                Button(host.savedAlias.map { "Update Saved Token (\($0))" } ?? "Save Current Account") {
+                Button(host.savedAlias.map { l10n.updateSavedToken($0) } ?? l10n.saveCurrentAccount) {
                     Task { await state.captureLocalToken(alias: host.savedAlias) }
                 }
                 .buttonStyle(.borderedProminent)
@@ -347,19 +418,32 @@ struct PopoverRootView: View {
             }
 
             if host.needsLocalAppReopen {
-                HStack {
-                    if state.isInsideAgentSession {
-                        Text("Agent session active: reopen Antigravity.app manually (Cmd+Q).")
+                VStack(alignment: .leading, spacing: 4) {
+                    if host.clientBusy {
+                        HStack(spacing: 6) {
+                            Button(l10n.reopenApp) {}
+                                .buttonStyle(.bordered)
+                                .controlSize(.mini)
+                                .disabled(true)
+                            Text(l10n.busyReopenNotice(host.activeTrajectories))
+                                .font(.caption2)
+                                .foregroundStyle(.orange)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    } else if state.isInsideAgentSession {
+                        Text(l10n.agentSessionNotice)
                             .font(.caption2)
                             .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
                     } else {
-                        Button("Reopen Antigravity.app") {
-                            let targetAcct = host.activeEmail ?? (state.accounts.first?.alias ?? "")
+                        Button(l10n.reopenApp) {
+                            let targetAcct = host.savedAlias ?? host.activeEmail ?? (state.accounts.first?.alias ?? "")
                             guard !targetAcct.isEmpty else { return }
                             Task { await state.reopenLocalAntigravityApp(forAccount: targetAcct) }
                         }
                         .buttonStyle(.bordered)
                         .controlSize(.mini)
+                        .disabled(state.busyTarget != nil)
                     }
                 }
             }
@@ -368,11 +452,91 @@ struct PopoverRootView: View {
         .background(cardBackground)
     }
 
+    func hostStatusPillsRow(_ host: HostStatus) -> some View {
+        HStack(spacing: 5) {
+            if host.activeEmail != nil {
+                statusPill(
+                    text: l10n.credentialWritten,
+                    icon: "key.fill",
+                    color: .secondary
+                )
+            }
+
+            if host.identityConfirmed {
+                let tierSuffix = host.conciseHubTierLabel.map { " · \($0)" } ?? ""
+                statusPill(
+                    text: "\(l10n.badgeHubVerified)\(tierSuffix)",
+                    icon: "checkmark.shield.fill",
+                    color: .green
+                )
+            } else if host.hasRunningLocalClient {
+                statusPill(
+                    text: l10n.badgeUnconfirmed,
+                    icon: "questionmark.circle.fill",
+                    color: .orange
+                )
+            }
+
+            if host.clientBusy {
+                statusPill(
+                    text: l10n.badgeBusy(host.activeTrajectories),
+                    icon: "bolt.circle.fill",
+                    color: .red
+                )
+            }
+            Spacer(minLength: 0)
+        }
+    }
+
+    private func hostRuntimeSummary(_ host: HostStatus) -> String? {
+        if state.privacyMode {
+            var parts: [String] = []
+            if !host.app2Pids.isEmpty {
+                parts.append("App (\(host.app2Pids.count))")
+            }
+            if !host.idePids.isEmpty {
+                let ver = host.ideVersion.map { " v\($0)" } ?? ""
+                parts.append("IDE\(ver) (\(host.idePids.count))")
+            }
+            if !host.hubPids.isEmpty {
+                parts.append("Hub (\(host.hubPids.count))")
+            }
+            return parts.isEmpty ? nil : parts.joined(separator: " · ")
+        }
+        if !host.app2Runtime.isEmpty {
+            return host.app2Runtime
+        }
+        var parts: [String] = []
+        if !host.idePids.isEmpty {
+            let ver = host.ideVersion.map { " v\($0)" } ?? ""
+            parts.append("IDE\(ver) PIDs=\(host.idePids)")
+        }
+        if !host.hubPids.isEmpty {
+            parts.append("Hub PIDs=\(host.hubPids)")
+        }
+        return parts.isEmpty ? nil : parts.joined(separator: " · ")
+    }
+
+    private func statusPill(text: String, icon: String, color: Color) -> some View {
+        HStack(spacing: 3) {
+            Image(systemName: icon)
+                .font(.system(size: 9))
+            Text(text)
+                .font(.caption2.weight(.medium))
+                .lineLimit(1)
+        }
+        .foregroundStyle(color)
+        .padding(.horizontal, 6)
+        .padding(.vertical, 2)
+        .background(Capsule().fill(color.opacity(0.14)))
+        .fixedSize()
+    }
+
     private func statusColor(for host: HostStatus) -> Color {
         if !host.reachable || !host.warnings.isEmpty {
             return host.stalePreserved ? .orange : .red
         }
-        if !host.notes.isEmpty {
+        if host.clientBusy || host.hasLiveIdentityMismatch || !host.notes.isEmpty {
             return .yellow
         }
         return .green
@@ -381,7 +545,7 @@ struct PopoverRootView: View {
     // MARK: - Accounts Tab
 
     private var sortedAccounts: [AccountItem] {
-        state.sortedAccounts(readyOnly: form.readyOnlyFilter)
+        state.sortedAccounts(readyOnly: form.readyOnlyFilter, searchQuery: form.searchQuery)
     }
 
     private var switchMenuAccounts: [AccountItem] {
@@ -394,18 +558,31 @@ struct PopoverRootView: View {
         return .red
     }
 
+    private func tierBadgeColors(_ tier: AccountTier) -> (fg: Color, bg: Color) {
+        switch tier {
+        case .ultra:
+            return (.white, Color.purple.opacity(0.82))
+        case .pro:
+            return (.white, Color.blue.opacity(0.80))
+        case .free:
+            return (.secondary, Color.secondary.opacity(0.18))
+        case .unknown:
+            return (.secondary, Color.clear)
+        }
+    }
+
     private var accountsTab: some View {
-        VStack(spacing: 10) {
+        VStack(spacing: 8) {
             DisclosureGroup(isExpanded: $form.showAddAccount) {
                 VStack(alignment: .leading, spacing: 6) {
-                    Text("Opens Terminal and runs `agy-acct add` without calling `/logout`.")
+                    Text(l10n.addAccountDesc)
                         .font(.caption2)
                         .foregroundStyle(.secondary)
 
                     HStack(spacing: 6) {
-                        TextField("Alias (e.g. work)", text: $form.newAlias)
+                        TextField(l10n.aliasPlaceholder, text: $form.newAlias)
                             .textFieldStyle(.roundedBorder)
-                        Button("Sign In") {
+                        Button(l10n.signIn) {
                             let alias = form.newAlias
                             Task { await state.startAddAccount(alias: alias, restorePrev: form.restorePrevOnAdd) }
                         }
@@ -414,177 +591,374 @@ struct PopoverRootView: View {
                         .disabled(form.newAlias.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                     }
 
-                    Toggle("Restore current active account after saving", isOn: $form.restorePrevOnAdd)
+                    Toggle(l10n.restorePrevToggle, isOn: $form.restorePrevOnAdd)
                         .font(.caption)
                         .toggleStyle(.checkbox)
                 }
                 .padding(.top, 4)
             } label: {
-                Text("Add Account (Official Browser OAuth)")
+                Text(l10n.addAccountTitle)
                     .font(.subheadline.weight(.semibold))
             }
-            .padding(10)
+            .padding(9)
             .background(cardBackground)
 
             if !state.accounts.isEmpty {
-                let geminiReadyCount = state.accounts.filter { acct in
-                    guard let q = state.quotaByAlias[acct.alias], q.hasUsableQuota else { return false }
-                    return q.isGeminiReady
-                }.count
+                let summary = state.accountGroupSummary
+                // Row 1: Compact Group Summary Bar + Quota Freshness
                 HStack(spacing: 6) {
-                    HStack(spacing: 4) {
-                        Text("Quota")
-                            .font(.caption.weight(.semibold))
+                    Text(l10n.groupSummaryLine(summary))
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.88)
+                    Spacer(minLength: 4)
+                    if let qUpdated = state.quotaUpdated {
+                        Text(qUpdated, style: .relative)
+                            .font(.caption2)
+                            .foregroundStyle(.tertiary)
                             .lineLimit(1)
                             .fixedSize()
-                        if let qUpdated = state.quotaUpdated {
-                            Text(qUpdated, style: .relative)
-                                .font(.caption2)
-                                .foregroundStyle(.secondary)
-                                .lineLimit(1)
-                                .truncationMode(.tail)
-                                .minimumScaleFactor(0.85)
-                        } else {
-                            Text("Not fetched")
-                                .font(.caption2)
-                                .foregroundStyle(.secondary)
-                                .lineLimit(1)
-                                .truncationMode(.tail)
-                                .minimumScaleFactor(0.85)
-                        }
-                    }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-
-                    if geminiReadyCount > 0 || form.readyOnlyFilter {
-                        Button {
-                            form.readyOnlyFilter.toggle()
-                        } label: {
-                            Text("Ready (\(geminiReadyCount))")
-                                .font(.caption2.weight(.medium))
-                                .lineLimit(1)
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 2)
-                                .background(
-                                    Capsule().fill(form.readyOnlyFilter ? Color.teal.opacity(0.26) : Color.secondary.opacity(0.14))
-                                )
-                                .foregroundStyle(form.readyOnlyFilter ? .teal : .secondary)
-                        }
-                        .buttonStyle(.borderless)
-                        .fixedSize()
-                        .help("Show only accounts with untouched 100% Gemini quota")
-                    }
-
-                    Menu {
-                        ForEach(AccountSortMode.allCases) { mode in
-                            Button {
-                                state.accountSort = mode
-                            } label: {
-                                if state.accountSort == mode {
-                                    Label(mode.displayName, systemImage: "checkmark")
-                                } else {
-                                    Text(mode.displayName)
-                                }
-                            }
-                        }
-                    } label: {
-                        Label(state.accountSort.displayName, systemImage: "arrow.up.arrow.down")
+                    } else {
+                        Text(l10n.notFetched)
                             .font(.caption2)
+                            .foregroundStyle(.tertiary)
+                            .lineLimit(1)
+                            .fixedSize()
                     }
-                    .menuStyle(.borderlessButton)
-                    .fixedSize()
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 5)
+                .background(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .fill(Color.primary.opacity(0.04))
+                )
 
-                    Button {
-                        Task { await state.refreshQuota(force: true) }
-                    } label: {
-                        if state.quotaLoading {
-                            ProgressView()
-                                .controlSize(.small)
-                                .frame(width: 14, height: 14)
-                        } else {
-                            Image(systemName: "arrow.clockwise")
-                                .font(.caption)
+                // Row 2: Live Search + Compact W / 5h / All Window Focus
+                HStack(spacing: 6) {
+                    HStack(spacing: 5) {
+                        Image(systemName: "magnifyingglass")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        TextField(l10n.searchPlaceholder, text: $form.searchQuery)
+                            .textFieldStyle(.plain)
+                            .font(.caption)
+                        if !form.searchQuery.isEmpty {
+                            Button {
+                                form.searchQuery = ""
+                            } label: {
+                                Image(systemName: "xmark.circle.fill")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                            .buttonStyle(.borderless)
                         }
                     }
-                    .buttonStyle(.borderless)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 4)
+                    .background(
+                        RoundedRectangle(cornerRadius: 7, style: .continuous)
+                            .fill(Color.primary.opacity(0.05))
+                    )
+
+                    HStack(spacing: 2) {
+                        ForEach(QuotaWindowFocus.allCases) { focus in
+                            Button {
+                                state.quotaWindowFocus = focus
+                            } label: {
+                                Text(focus.shortLabel)
+                                    .font(.caption2.weight(state.quotaWindowFocus == focus ? .semibold : .regular))
+                                    .lineLimit(1)
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 3)
+                                    .background(
+                                        RoundedRectangle(cornerRadius: 5, style: .continuous)
+                                            .fill(state.quotaWindowFocus == focus ? Color.accentColor.opacity(0.85) : Color.clear)
+                                    )
+                                    .foregroundStyle(state.quotaWindowFocus == focus ? Color.white : .secondary)
+                            }
+                            .buttonStyle(.borderless)
+                            .fixedSize()
+                        }
+                    }
+                    .padding(2)
+                    .background(
+                        RoundedRectangle(cornerRadius: 7, style: .continuous)
+                            .fill(Color.primary.opacity(0.05))
+                    )
                     .fixedSize()
-                    .help("Refresh quota for all accounts")
-                    .disabled(state.quotaLoading)
                 }
-                .padding(.horizontal, 4)
+
+                // Row 3: Clean single-line Toolbar (Pro First · Ready (N) · Sort Menu · Refresh)
+                accountsToolbarRow(readyCount: summary.readyCount)
             }
 
             if state.accounts.isEmpty {
                 Spacer()
                 ContentUnavailableView(
-                    "No Saved Accounts",
+                    l10n.noSavedAccountsTitle,
                     systemImage: "person.crop.circle.badge.plus",
-                    description: Text("Add an alias above to sign in via official Google OAuth.")
+                    description: Text(l10n.noSavedAccountsDesc)
+                )
+                Spacer()
+            } else if sortedAccounts.isEmpty {
+                Spacer()
+                ContentUnavailableView(
+                    l10n.noMatchingAccountsTitle,
+                    systemImage: "magnifyingglass",
+                    description: Text(l10n.noMatchingAccountsDesc)
                 )
                 Spacer()
             } else {
                 ScrollView {
                     LazyVStack(spacing: 6) {
                         ForEach(sortedAccounts) { acct in
-                            VStack(alignment: .leading, spacing: 6) {
-                                HStack(spacing: 8) {
-                                    Text(acct.activeExact ? "*" : (acct.active ? "~" : " "))
-                                        .font(.body.monospaced().bold())
-                                        .foregroundStyle(acct.activeExact ? .green : .orange)
-                                        .frame(width: 14)
-
-                                    VStack(alignment: .leading, spacing: 2) {
-                                        Text(acct.alias)
-                                            .font(.subheadline.weight(.medium))
-                                        Text("\(acct.email) · \(acct.updatedDisplay)")
-                                            .font(.caption2)
-                                            .foregroundStyle(.secondary)
-                                            .lineLimit(1)
-                                            .truncationMode(.middle)
-                                    }
-
-                                    Spacer()
-
-                                    Text(acct.rtHash)
-                                        .font(.caption2.monospaced())
-                                        .foregroundStyle(.secondary)
-
-                                    if form.confirmDeleteAlias == acct.alias {
-                                        Button("Confirm") {
-                                            form.confirmDeleteAlias = nil
-                                            Task { await state.removeAccount(alias: acct.alias, allHosts: false) }
-                                        }
-                                        .buttonStyle(.borderedProminent)
-                                        .tint(.red)
-                                        .controlSize(.mini)
-
-                                        Button("Cancel") {
-                                            form.confirmDeleteAlias = nil
-                                        }
-                                        .buttonStyle(.borderless)
-                                        .font(.caption2)
-                                    } else {
-                                        Button {
-                                            form.confirmDeleteAlias = acct.alias
-                                        } label: {
-                                            Image(systemName: "trash")
-                                                .font(.caption)
-                                                .foregroundStyle(.secondary)
-                                        }
-                                        .buttonStyle(.borderless)
-                                        .help("Remove saved account backup")
-                                    }
-                                }
-
-                                TimelineView(.periodic(from: .now, by: 60)) { context in
-                                    accountQuotaView(alias: acct.alias, now: context.date)
-                                }
-                                .padding(.leading, 22)
-                            }
-                            .padding(8)
-                            .background(cardBackground)
+                            accountCard(acct)
                         }
                     }
                 }
+            }
+        }
+    }
+
+    func accountsToolbarRow(readyCount: Int) -> some View {
+        HStack(spacing: 6) {
+            Button {
+                state.proFirst.toggle()
+            } label: {
+                Text(l10n.proFirstPill)
+                    .font(.caption2.weight(.medium))
+                    .lineLimit(1)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 3)
+                    .background(
+                        Capsule().fill(state.proFirst ? Color.accentColor.opacity(0.85) : Color.secondary.opacity(0.16))
+                    )
+                    .foregroundStyle(state.proFirst ? Color.white : .secondary)
+            }
+            .buttonStyle(.borderless)
+            .fixedSize()
+            .help(l10n.helpProFirst)
+
+            if readyCount > 0 || form.readyOnlyFilter {
+                Button {
+                    form.readyOnlyFilter.toggle()
+                } label: {
+                    Text(l10n.readyPill(readyCount))
+                        .font(.caption2.weight(.medium))
+                        .lineLimit(1)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 3)
+                        .background(
+                            Capsule().fill(form.readyOnlyFilter ? Color.teal.opacity(0.85) : Color.secondary.opacity(0.16))
+                        )
+                        .foregroundStyle(form.readyOnlyFilter ? Color.white : .secondary)
+                }
+                .buttonStyle(.borderless)
+                .fixedSize()
+                .help(l10n.helpReadyOnly)
+            }
+
+            Spacer(minLength: 4)
+
+            Menu {
+                ForEach(AccountSortMode.allCases) { mode in
+                    Button {
+                        state.accountSort = mode
+                    } label: {
+                        if state.accountSort == mode {
+                            Label(l10n.sortModeName(mode), systemImage: "checkmark")
+                        } else {
+                            Text(l10n.sortModeName(mode))
+                        }
+                    }
+                }
+            } label: {
+                Label(l10n.sortModeName(state.accountSort), systemImage: "arrow.up.arrow.down")
+                    .font(.caption2)
+                    .lineLimit(1)
+            }
+            .menuStyle(.borderlessButton)
+            .fixedSize()
+
+            Button {
+                Task { await state.refreshQuota(force: true) }
+            } label: {
+                if state.quotaLoading {
+                    ProgressView()
+                        .controlSize(.small)
+                        .frame(width: 14, height: 14)
+                } else {
+                    Image(systemName: "arrow.clockwise")
+                        .font(.caption)
+                }
+            }
+            .buttonStyle(.borderless)
+            .fixedSize()
+            .help(l10n.helpRefreshQuota)
+            .disabled(state.quotaLoading)
+        }
+        .padding(.horizontal, 2)
+    }
+
+    private func accountCard(_ acct: AccountItem) -> some View {
+        let quota = state.quotaByAlias[acct.alias]
+        let tier = effectiveTier(account: acct, quota: quota)
+        let tierStyle = tierBadgeColors(tier)
+
+        return VStack(alignment: .leading, spacing: 5) {
+            HStack(spacing: 6) {
+                Text(acct.activeExact ? "*" : (acct.active ? "~" : " "))
+                    .font(.body.monospaced().bold())
+                    .foregroundStyle(acct.activeExact ? .green : .orange)
+                    .frame(width: 14)
+
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 5) {
+                        Text(acct.alias)
+                            .font(.subheadline.weight(.medium))
+                            .lineLimit(1)
+
+                        if let badge = tier.badgeText {
+                            Text(badge)
+                                .font(.system(size: 9, weight: .semibold))
+                                .lineLimit(1)
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 1)
+                                .background(Capsule().fill(tierStyle.bg))
+                                .foregroundStyle(tierStyle.fg)
+                                .fixedSize()
+                        }
+
+                        if acct.disabled {
+                            Text(l10n.badgePaused)
+                                .font(.system(size: 9, weight: .semibold))
+                                .lineLimit(1)
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 1)
+                                .background(Capsule().fill(Color.orange.opacity(0.18)))
+                                .foregroundStyle(.orange)
+                                .fixedSize()
+                        }
+                    }
+
+                    Text(state.privacyMode ? acct.updatedDisplay : "\(acct.email) · \(acct.updatedDisplay)")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
+
+                Spacer(minLength: 4)
+
+                Text(acct.rtHash)
+                    .font(.caption2.monospaced())
+                    .foregroundStyle(.secondary)
+                    .fixedSize()
+
+                if form.confirmDeleteAlias == acct.alias {
+                    Button(l10n.confirmDelete) {
+                        form.confirmDeleteAlias = nil
+                        Task { await state.removeAccount(alias: acct.alias, allHosts: false) }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(.red)
+                    .controlSize(.mini)
+
+                    Button(l10n.cancel) {
+                        form.confirmDeleteAlias = nil
+                    }
+                    .buttonStyle(.borderless)
+                    .font(.caption2)
+                } else {
+                    Menu {
+                        Button(l10n.menuEditNote) {
+                            form.editingNoteAlias = acct.alias
+                            form.editingNoteText = acct.note
+                        }
+
+                        Button(acct.disabled ? l10n.menuEnableAccount : l10n.menuPauseAccount) {
+                            Task {
+                                await state.updateAccountMeta(alias: acct.alias, disabled: !acct.disabled)
+                            }
+                        }
+
+                        Menu(l10n.menuTier) {
+                            tierMenuOption(alias: acct.alias, label: l10n.tierAuto, cliValue: "auto", selected: acct.tierSource != "manual")
+                            tierMenuOption(alias: acct.alias, label: "Pro", cliValue: "pro", selected: acct.tierSource == "manual" && acct.tier == .pro)
+                            tierMenuOption(alias: acct.alias, label: "Ultra", cliValue: "ultra", selected: acct.tierSource == "manual" && acct.tier == .ultra)
+                            tierMenuOption(alias: acct.alias, label: "Free", cliValue: "free", selected: acct.tierSource == "manual" && acct.tier == .free)
+                        }
+
+                        Divider()
+
+                        Button(role: .destructive) {
+                            form.confirmDeleteAlias = acct.alias
+                        } label: {
+                            Label(l10n.menuRemoveBackup, systemImage: "trash")
+                        }
+                    } label: {
+                        Image(systemName: "ellipsis.circle")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    .menuStyle(.borderlessButton)
+                    .fixedSize()
+                }
+            }
+
+            if form.editingNoteAlias == acct.alias {
+                HStack(spacing: 6) {
+                    TextField(l10n.notePlaceholder, text: $form.editingNoteText)
+                        .textFieldStyle(.roundedBorder)
+                        .font(.caption)
+                    Button(l10n.save) {
+                        let newNote = form.editingNoteText.trimmingCharacters(in: .whitespacesAndNewlines)
+                        form.editingNoteAlias = nil
+                        Task {
+                            await state.updateAccountMeta(alias: acct.alias, note: newNote)
+                        }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.mini)
+                    Button(l10n.cancel) {
+                        form.editingNoteAlias = nil
+                    }
+                    .buttonStyle(.borderless)
+                    .font(.caption2)
+                }
+                .padding(.leading, 20)
+            } else if !acct.note.isEmpty {
+                HStack(spacing: 4) {
+                    Image(systemName: "note.text")
+                        .font(.system(size: 10))
+                        .foregroundStyle(.secondary)
+                    Text(acct.note)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
+                }
+                .padding(.leading, 20)
+            }
+
+            TimelineView(.periodic(from: .now, by: 60)) { context in
+                accountQuotaView(alias: acct.alias, now: context.date)
+            }
+            .padding(.leading, 20)
+        }
+        .padding(8)
+        .background(cardBackground)
+        .opacity(acct.disabled ? 0.72 : 1.0)
+    }
+
+    private func tierMenuOption(alias: String, label: String, cliValue: String, selected: Bool) -> some View {
+        Button {
+            Task { await state.updateAccountMeta(alias: alias, tier: cliValue) }
+        } label: {
+            if selected {
+                Label(label, systemImage: "checkmark")
+            } else {
+                Text(label)
             }
         }
     }
@@ -595,20 +969,40 @@ struct PopoverRootView: View {
             if quota.ok || quota.stale {
                 VStack(alignment: .leading, spacing: 3) {
                     ForEach(quota.groups) { group in
-                        HStack(spacing: 6) {
-                            Text(group.shortName)
-                                .font(.caption2.weight(.medium))
-                                .foregroundStyle(.secondary)
-                                .frame(width: 66, alignment: .leading)
+                        let filteredShared = group.sharedBuckets.filter { state.quotaWindowFocus.matches(window: $0.window) }
+                        let filteredDedicated = group.dedicatedBuckets.filter { state.quotaWindowFocus.matches(window: $0.window) }
 
-                            ForEach(group.buckets) { bucket in
-                                bucketBadge(bucket, now: now)
+                        if !filteredShared.isEmpty {
+                            HStack(spacing: 6) {
+                                Text(group.shortName)
+                                    .font(.caption2.weight(.medium))
+                                    .foregroundStyle(.secondary)
+                                    .frame(width: 64, alignment: .leading)
+                                    .lineLimit(1)
+
+                                ForEach(filteredShared) { bucket in
+                                    bucketBadge(bucket, now: now)
+                                }
+                            }
+                        }
+
+                        if !filteredDedicated.isEmpty {
+                            HStack(spacing: 6) {
+                                Text(filteredDedicated.first?.dedicatedLabel ?? "Dedicated")
+                                    .font(.caption2.weight(.medium))
+                                    .foregroundStyle(.tertiary)
+                                    .frame(width: 64, alignment: .leading)
+                                    .lineLimit(1)
+
+                                ForEach(filteredDedicated) { bucket in
+                                    bucketBadge(bucket, now: now)
+                                }
                             }
                         }
                     }
                     if quota.stale {
                         HStack(spacing: 4) {
-                            Text("cached")
+                            Text(l10n.badgeCachedSmall)
                                 .font(.caption2.weight(.medium))
                                 .padding(.horizontal, 4)
                                 .padding(.vertical, 1)
@@ -624,7 +1018,7 @@ struct PopoverRootView: View {
                     }
                 }
             } else if quota.needsLogin {
-                Text("Re-login needed: run agy-acct add \(alias)")
+                Text(l10n.reloginNeeded(alias))
                     .font(.caption2)
                     .foregroundStyle(.orange)
                     .fixedSize(horizontal: false, vertical: true)
@@ -634,12 +1028,12 @@ struct PopoverRootView: View {
                     .foregroundStyle(.red)
                     .fixedSize(horizontal: false, vertical: true)
             } else {
-                Text("Quota: –")
+                Text(l10n.quotaDash)
                     .font(.caption2)
                     .foregroundStyle(.secondary)
             }
         } else {
-            Text("Quota: –")
+            Text(l10n.quotaDash)
                 .font(.caption2)
                 .foregroundStyle(.secondary)
         }
@@ -660,11 +1054,11 @@ struct PopoverRootView: View {
                 ProgressView(value: 1.0)
                     .progressViewStyle(.linear)
                     .tint(.green)
-                    .frame(width: 44)
+                    .frame(width: 42)
                 Text("100%")
                     .font(.caption2.monospacedDigit())
                     .foregroundStyle(.green)
-                Text("Ready")
+                Text(l10n.badgeReady)
                     .font(.caption2.weight(.medium))
                     .padding(.horizontal, 4)
                     .padding(.vertical, 1)
@@ -680,7 +1074,7 @@ struct PopoverRootView: View {
                 ProgressView(value: clamped)
                     .progressViewStyle(.linear)
                     .tint(quotaColor(for: clamped))
-                    .frame(width: 44)
+                    .frame(width: 42)
                 Text("\(pct)%")
                     .font(.caption2.monospacedDigit())
                     .foregroundStyle(quotaColor(for: clamped))
@@ -693,19 +1087,279 @@ struct PopoverRootView: View {
         }
     }
 
+    // MARK: - Stats Tab
+
+    private var statsTab: some View {
+        VStack(spacing: 10) {
+            HStack(spacing: 8) {
+                Picker("", selection: Binding(
+                    get: { state.statsWindow },
+                    set: { newWindow in
+                        Task { await state.loadLocalStats(days: newWindow, force: true) }
+                    }
+                )) {
+                    ForEach(StatsWindow.allCases) { w in
+                        Text(l10n.statsWindowLabel(w)).tag(w)
+                    }
+                }
+                .labelsHidden()
+                .pickerStyle(.segmented)
+
+                Button {
+                    Task { await state.loadLocalStats(force: true) }
+                } label: {
+                    if state.statsLoading {
+                        ProgressView()
+                            .controlSize(.small)
+                            .frame(width: 14, height: 14)
+                    } else {
+                        Image(systemName: "arrow.clockwise")
+                    }
+                }
+                .buttonStyle(.borderless)
+                .disabled(state.statsLoading)
+            }
+
+            if state.statsLoading && state.statsReport == nil {
+                Spacer()
+                VStack(spacing: 8) {
+                    ProgressView()
+                    Text(l10n.statsScanning)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+            } else if let err = state.statsError, state.statsReport == nil {
+                Spacer()
+                VStack(spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle")
+                        .font(.title2)
+                        .foregroundStyle(.orange)
+                    Text(err)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+                    Button(l10n.statsRetry) {
+                        Task { await state.loadLocalStats(force: true) }
+                    }
+                    .controlSize(.small)
+                }
+                .padding()
+                Spacer()
+            } else if let report = state.statsReport {
+                if report.generationsCount == 0 && report.models.isEmpty {
+                    Spacer()
+                    ContentUnavailableView(
+                        l10n.statsEmptyTitle,
+                        systemImage: "chart.bar.xaxis",
+                        description: Text(l10n.statsEmptyDesc)
+                    )
+                    Spacer()
+                } else {
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 10) {
+                            LazyVGrid(columns: [GridItem(.flexible(), spacing: 8), GridItem(.flexible(), spacing: 8)], spacing: 8) {
+                                statMetricCard(
+                                    title: l10n.statsTotalTokens,
+                                    value: formatCompactTokenCount(report.totalTokens),
+                                    subtitle: "In \(formatCompactTokenCount(report.totalInputTokens)) · Out \(formatCompactTokenCount(report.totalOutputTokens)) · Cache \(formatCompactTokenCount(report.totalCacheReadTokens))"
+                                )
+                                statMetricCard(
+                                    title: l10n.statsCacheHit,
+                                    value: report.cacheHitPercent.map { String(format: "%.1f%%", $0) } ?? "–",
+                                    subtitle: "Cache \(formatCompactTokenCount(report.totalCacheReadTokens))"
+                                )
+                                statMetricCard(
+                                    title: l10n.statsMedianTtft,
+                                    value: report.medianTtftMs.map(formatDurationMs) ?? "–",
+                                    subtitle: l10n.statsWindowLabel(state.statsWindow)
+                                )
+                                statMetricCard(
+                                    title: l10n.statsMedianSpeed,
+                                    value: report.medianTokPerSec.map { String(format: "%.1f tok/s", $0) } ?? "–",
+                                    subtitle: l10n.statsMetaLine(conversations: report.conversationsScanned, generations: report.generationsCount)
+                                )
+                            }
+
+                            if !report.models.isEmpty {
+                                VStack(alignment: .leading, spacing: 6) {
+                                    Text(l10n.statsByModel)
+                                        .font(.subheadline.weight(.semibold))
+
+                                    ForEach(report.models) { row in
+                                        VStack(alignment: .leading, spacing: 3) {
+                                            HStack {
+                                                Text(row.model)
+                                                    .font(.caption.weight(.semibold))
+                                                    .lineLimit(1)
+                                                    .truncationMode(.middle)
+                                                Spacer()
+                                                Text("\(row.generations)x")
+                                                    .font(.caption2.monospacedDigit())
+                                                    .foregroundStyle(.secondary)
+                                            }
+                                            HStack(spacing: 8) {
+                                                Text("In \(formatCompactTokenCount(row.inputTokens)) · Out \(formatCompactTokenCount(row.outputTokens)) · Cache \(formatCompactTokenCount(row.cacheReadTokens))")
+                                                    .font(.caption2.monospacedDigit())
+                                                    .foregroundStyle(.secondary)
+                                                    .lineLimit(1)
+                                                Spacer(minLength: 4)
+                                                let ttft = row.medianTtftMs.map(formatDurationMs) ?? "–"
+                                                let tps = row.medianTokPerSec.map { String(format: "%.0f t/s", $0) } ?? "–"
+                                                Text("\(ttft) · \(tps)")
+                                                    .font(.caption2.monospacedDigit())
+                                                    .foregroundStyle(.secondary)
+                                                    .fixedSize()
+                                            }
+                                        }
+                                        .padding(.vertical, 3)
+                                        if row.id != report.models.last?.id {
+                                            Divider()
+                                        }
+                                    }
+                                }
+                                .padding(10)
+                                .background(cardBackground)
+                            }
+
+                            Text(l10n.statsFooterNote)
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                                .padding(.horizontal, 2)
+                        }
+                    }
+                }
+            } else {
+                Spacer()
+                ProgressView()
+                Spacer()
+            }
+        }
+    }
+
+    private func statMetricCard(title: String, value: String, subtitle: String) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text(title)
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+            Text(value)
+                .font(.title3.weight(.semibold).monospacedDigit())
+                .lineLimit(1)
+                .minimumScaleFactor(0.8)
+            Text(subtitle)
+                .font(.system(size: 10))
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+                .truncationMode(.tail)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(9)
+        .background(cardBackground)
+    }
+
     // MARK: - Settings Tab
 
     private var settingsTab: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 10) {
+                // General Preferences Card
+                VStack(alignment: .leading, spacing: 8) {
+                    Text(l10n.settingsGeneral)
+                        .font(.subheadline.weight(.semibold))
+
+                    HStack {
+                        Text(l10n.settingsLaunchAtLogin)
+                            .font(.caption)
+                        Spacer()
+                        Toggle(
+                            "",
+                            isOn: Binding(
+                                get: { launchAtLogin.isEnabled },
+                                set: { newVal in
+                                    launchAtLogin.setEnabled(newVal, isTraditionalChinese: state.language == .zhHant)
+                                }
+                            )
+                        )
+                        .labelsHidden()
+                        .toggleStyle(.switch)
+                        .controlSize(.small)
+                    }
+
+                    if let msg = launchAtLogin.statusMessage {
+                        Text(msg)
+                            .font(.caption2)
+                            .foregroundStyle(.orange)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+
+                    HStack {
+                        Text(l10n.settingsLanguage)
+                            .font(.caption)
+                        Spacer()
+                        Picker("", selection: $state.language) {
+                            ForEach(AppLanguage.allCases) { lang in
+                                Text(lang.displayName).tag(lang)
+                            }
+                        }
+                        .labelsHidden()
+                        .pickerStyle(.segmented)
+                        .frame(width: 170)
+                    }
+
+                    HStack(alignment: .top) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(l10n.settingsPrivacyMode)
+                                .font(.caption)
+                            Text(l10n.settingsPrivacyModeHint)
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer(minLength: 8)
+                        Toggle("", isOn: $state.privacyMode)
+                            .labelsHidden()
+                            .toggleStyle(.switch)
+                            .controlSize(.small)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(10)
+                .background(cardBackground)
+
+                // Non-Secret Config Backup Card
                 VStack(alignment: .leading, spacing: 6) {
-                    Text("Configured Hosts")
+                    Text(l10n.settingsConfigBackup)
+                        .font(.subheadline.weight(.semibold))
+                    Text(l10n.settingsConfigBackupHint)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    HStack(spacing: 8) {
+                        Button(l10n.exportConfigButton) {
+                            presentExportPanel()
+                        }
+                        .controlSize(.small)
+
+                        Button(l10n.importConfigButton) {
+                            presentImportPanel()
+                        }
+                        .controlSize(.small)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(10)
+                .background(cardBackground)
+
+                // Configured Hosts Card
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(l10n.configuredHosts)
                         .font(.subheadline.weight(.semibold))
                     ForEach(state.configuredHosts) { h in
                         HStack {
                             Text(h.host)
                                 .font(.callout.weight(.medium))
-                            Text(h.isSelf ? "(this machine)" : "ssh: \(h.sshTarget ?? h.host)")
+                            Text(h.isSelf ? l10n.thisMachineTag : "ssh: \(h.sshTarget ?? h.host)")
                                 .font(.caption2)
                                 .foregroundStyle(.secondary)
                             Spacer()
@@ -724,15 +1378,16 @@ struct PopoverRootView: View {
                 .padding(10)
                 .background(cardBackground)
 
+                // Add Host Card
                 VStack(alignment: .leading, spacing: 6) {
-                    Text("Add Host")
+                    Text(l10n.addHostTitle)
                         .font(.subheadline.weight(.semibold))
                     HStack(spacing: 6) {
-                        TextField("Host name", text: $form.newHostName)
+                        TextField(l10n.hostNamePlaceholder, text: $form.newHostName)
                             .textFieldStyle(.roundedBorder)
-                        TextField("SSH target (opt.)", text: $form.newHostSshTarget)
+                        TextField(l10n.sshTargetPlaceholder, text: $form.newHostSshTarget)
                             .textFieldStyle(.roundedBorder)
-                        Button("Add") {
+                        Button(l10n.addButton) {
                             let n = form.newHostName
                             let s = form.newHostSshTarget
                             form.newHostName = ""
@@ -747,19 +1402,20 @@ struct PopoverRootView: View {
                 .padding(10)
                 .background(cardBackground)
 
+                // Discovered SSH Hosts Card
                 VStack(alignment: .leading, spacing: 6) {
                     HStack {
-                        Text("Discovered in ~/.ssh/config")
+                        Text(l10n.discoveredSshTitle)
                             .font(.subheadline.weight(.semibold))
                         Spacer()
-                        Button("Scan") {
+                        Button(l10n.scanButton) {
                             Task { await state.scanSsh() }
                         }
                         .controlSize(.mini)
                     }
 
                     if state.sshCandidates.isEmpty {
-                        Text("No concrete Host entries found.")
+                        Text(l10n.noSshEntries)
                             .font(.caption2)
                             .foregroundStyle(.secondary)
                     } else {
@@ -769,11 +1425,11 @@ struct PopoverRootView: View {
                                     .font(.caption)
                                 Spacer()
                                 if cand.configured {
-                                    Text("Configured")
+                                    Text(l10n.configuredLabel)
                                         .font(.caption2)
                                         .foregroundStyle(.secondary)
                                 } else {
-                                    Button("+ Add") {
+                                    Button(l10n.addPlusButton) {
                                         Task { await state.addHost(name: cand.host, sshTarget: nil) }
                                     }
                                     .controlSize(.mini)
@@ -785,9 +1441,10 @@ struct PopoverRootView: View {
                 .padding(10)
                 .background(cardBackground)
 
+                // About & Privacy Disclosure Card
                 VStack(alignment: .leading, spacing: 6) {
                     HStack {
-                        Text("About")
+                        Text(l10n.aboutTitle)
                             .font(.subheadline.weight(.semibold))
                         Spacer()
                         Text("v\(state.appVersion)")
@@ -795,17 +1452,17 @@ struct PopoverRootView: View {
                             .foregroundStyle(.secondary)
                     }
                     HStack(spacing: 8) {
-                        Button("Check for Updates") {
+                        Button(l10n.checkUpdatesButton) {
                             Task { await state.checkForUpdates(manual: true) }
                         }
                         .controlSize(.small)
 
-                        Button("Open Releases") {
+                        Button(l10n.openReleasesButton) {
                             NSWorkspace.shared.open(UpdateChecker.releasesPageURL)
                         }
                         .controlSize(.small)
                     }
-                    Text("Quota uses the official `agy usage` command per saved account in an isolated temp HOME; no tokens leave this Mac except to Google via agy.")
+                    Text(l10n.privacyDisclosure)
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
@@ -821,6 +1478,33 @@ struct PopoverRootView: View {
                 .foregroundStyle(.secondary)
                 .padding(.horizontal, 4)
             }
+        }
+    }
+
+    private func presentExportPanel() {
+        onModalWillBegin()
+        let panel = NSSavePanel()
+        panel.allowedContentTypes = [.json]
+        panel.nameFieldStringValue = "agy-acct-config.json"
+        panel.canCreateDirectories = true
+        let response = panel.runModal()
+        onModalDidEnd()
+        if response == .OK, let url = panel.url {
+            Task { await state.exportConfig(to: url.path) }
+        }
+    }
+
+    private func presentImportPanel() {
+        onModalWillBegin()
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = [.json]
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        let response = panel.runModal()
+        onModalDidEnd()
+        if response == .OK, let url = panel.url {
+            Task { await state.importConfig(from: url.path) }
         }
     }
 

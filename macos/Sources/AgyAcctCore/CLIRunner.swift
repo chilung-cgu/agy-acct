@@ -8,6 +8,7 @@ public struct CLIOutput: Sendable, Equatable {
 
 public enum CLIError: LocalizedError, Sendable, Equatable {
     case cliNotFound
+    case lockContention(String)
     case commandFailed(args: [String], exitCode: Int32, message: String)
     case invalidJSON(String)
     case appleScriptFailed(String)
@@ -16,6 +17,10 @@ public enum CLIError: LocalizedError, Sendable, Equatable {
         switch self {
         case .cliNotFound:
             return "Could not locate `agy-acct` CLI script."
+        case let .lockContention(detail):
+            return detail.isEmpty
+                ? "Another agy-acct switch or write operation is in progress (exit 5). Try again shortly."
+                : detail
         case let .commandFailed(args, exitCode, message):
             let cmd = args.joined(separator: " ")
             return message.isEmpty ? "Command `\(cmd)` failed with exit code \(exitCode)." : message
@@ -145,10 +150,19 @@ public struct CLIRunner: Sendable {
         return output.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
+    private func failureError(args: [String], output: CLIOutput) -> CLIError {
+        let msg = bestErrorMessage(output)
+        if output.exitCode == 5 {
+            return .lockContention(msg)
+        }
+        return .commandFailed(args: args, exitCode: output.exitCode, message: msg)
+    }
+
     public func listAccounts() async throws -> [AccountItem] {
-        let out = try await run(["list", "--json"])
+        let args = ["list", "--json"]
+        let out = try await run(args)
         if out.exitCode != 0 {
-            throw CLIError.commandFailed(args: ["list", "--json"], exitCode: out.exitCode, message: bestErrorMessage(out))
+            throw failureError(args: args, output: out)
         }
         return try decodeJSON([AccountItem].self, from: out.stdout)
     }
@@ -164,7 +178,7 @@ public struct CLIRunner: Sendable {
         if trimmed.hasPrefix("["), let parsed = try? JSONDecoder().decode([HostStatus].self, from: Data(trimmed.utf8)) {
             return parsed
         }
-        throw CLIError.commandFailed(args: args, exitCode: out.exitCode, message: bestErrorMessage(out))
+        throw failureError(args: args, output: out)
     }
 
     public func quota(aliases: [String] = [], refresh: Bool = false) async throws -> QuotaReport {
@@ -178,7 +192,7 @@ public struct CLIRunner: Sendable {
         if trimmed.hasPrefix("{"), let parsed = try? JSONDecoder().decode(QuotaReport.self, from: Data(trimmed.utf8)) {
             return parsed
         }
-        throw CLIError.commandFailed(args: args, exitCode: out.exitCode, message: bestErrorMessage(out))
+        throw failureError(args: args, output: out)
     }
 
     public func switchHosts(
@@ -199,15 +213,81 @@ public struct CLIRunner: Sendable {
         if trimmed.hasPrefix("["), let parsed = try? JSONDecoder().decode([SwitchResult].self, from: Data(trimmed.utf8)) {
             return parsed
         }
-        throw CLIError.commandFailed(args: args, exitCode: out.exitCode, message: bestErrorMessage(out))
+        throw failureError(args: args, output: out)
     }
 
     public func reopenLocalApp(account: String) async throws -> String {
-        let out = try await run(["use", account, "--restart-app"])
+        let args = ["use", account, "--restart-app"]
+        let out = try await run(args)
         if out.exitCode != 0 {
-            throw CLIError.commandFailed(args: ["use", account, "--restart-app"], exitCode: out.exitCode, message: bestErrorMessage(out))
+            throw failureError(args: args, output: out)
         }
         return out.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    public func reopenLocalAppJSON(account: String) async throws -> UseRestartResult {
+        let args = ["use", account, "--restart-app", "--json"]
+        let out = try await run(args)
+        let trimmed = out.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.hasPrefix("{"), let parsed = try? JSONDecoder().decode(UseRestartResult.self, from: Data(trimmed.utf8)) {
+            return parsed
+        }
+        throw failureError(args: args, output: out)
+    }
+
+    public func updateMeta(
+        alias: String,
+        note: String? = nil,
+        disabled: Bool? = nil,
+        tier: String? = nil
+    ) async throws -> MetaResult {
+        var args = ["meta", alias]
+        if let note {
+            args.append(contentsOf: ["--note", note])
+        }
+        if let disabled {
+            args.append(disabled ? "--disable" : "--enable")
+        }
+        if let tier {
+            args.append(contentsOf: ["--tier", tier])
+        }
+        args.append("--json")
+        let out = try await run(args)
+        if out.exitCode != 0 {
+            throw failureError(args: args, output: out)
+        }
+        let trimmed = out.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.hasPrefix("{") {
+            return try decodeJSON(MetaResult.self, from: trimmed)
+        }
+        return MetaResult(alias: alias, note: note ?? "", disabled: disabled ?? false)
+    }
+
+    public func exportConfig(outputPath: String) async throws -> String {
+        let args = ["config-export", "--output", outputPath]
+        let out = try await run(args)
+        if out.exitCode != 0 {
+            throw failureError(args: args, output: out)
+        }
+        return out.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    public func importConfig(inputPath: String) async throws -> String {
+        let args = ["config-import", inputPath]
+        let out = try await run(args)
+        if out.exitCode != 0 {
+            throw failureError(args: args, output: out)
+        }
+        return out.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    public func localStats(days: StatsWindow = .sevenDays) async throws -> LocalStatsReport {
+        let args = ["stats", "--days", days.cliValue, "--json"]
+        let out = try await run(args)
+        if out.exitCode != 0 {
+            throw failureError(args: args, output: out)
+        }
+        return try decodeJSON(LocalStatsReport.self, from: out.stdout)
     }
 
     public func saveActiveCredential(alias: String? = nil) async throws -> SaveResult {
@@ -218,7 +298,7 @@ public struct CLIRunner: Sendable {
         args.append("--json")
         let out = try await run(args)
         if out.exitCode != 0 {
-            throw CLIError.commandFailed(args: args, exitCode: out.exitCode, message: bestErrorMessage(out))
+            throw failureError(args: args, output: out)
         }
         return try decodeJSON(SaveResult.self, from: out.stdout)
     }
@@ -229,23 +309,25 @@ public struct CLIRunner: Sendable {
         if scriptOnly { args.append("--script-only") }
         let out = try await run(args)
         if out.exitCode != 0 {
-            throw CLIError.commandFailed(args: args, exitCode: out.exitCode, message: bestErrorMessage(out))
+            throw failureError(args: args, output: out)
         }
         return out.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     public func listHosts() async throws -> HostsListResponse {
-        let out = try await run(["hosts", "list", "--json"])
+        let args = ["hosts", "list", "--json"]
+        let out = try await run(args)
         if out.exitCode != 0 {
-            throw CLIError.commandFailed(args: ["hosts", "list", "--json"], exitCode: out.exitCode, message: bestErrorMessage(out))
+            throw failureError(args: args, output: out)
         }
         return try decodeJSON(HostsListResponse.self, from: out.stdout)
     }
 
     public func scanSshHosts() async throws -> [SshHostCandidate] {
-        let out = try await run(["hosts", "scan-ssh", "--json"])
+        let args = ["hosts", "scan-ssh", "--json"]
+        let out = try await run(args)
         if out.exitCode != 0 {
-            throw CLIError.commandFailed(args: ["hosts", "scan-ssh", "--json"], exitCode: out.exitCode, message: bestErrorMessage(out))
+            throw failureError(args: args, output: out)
         }
         return try decodeJSON([SshHostCandidate].self, from: out.stdout)
     }
@@ -257,14 +339,15 @@ public struct CLIRunner: Sendable {
         }
         let out = try await run(args)
         if out.exitCode != 0 {
-            throw CLIError.commandFailed(args: args, exitCode: out.exitCode, message: bestErrorMessage(out))
+            throw failureError(args: args, output: out)
         }
     }
 
     public func removeHost(name: String) async throws {
-        let out = try await run(["hosts", "rm", name])
+        let args = ["hosts", "rm", name]
+        let out = try await run(args)
         if out.exitCode != 0 {
-            throw CLIError.commandFailed(args: ["hosts", "rm", name], exitCode: out.exitCode, message: bestErrorMessage(out))
+            throw failureError(args: args, output: out)
         }
     }
 
@@ -273,7 +356,7 @@ public struct CLIRunner: Sendable {
         if allHosts { args.append("--all-hosts") }
         let out = try await run(args)
         if out.exitCode != 0 {
-            throw CLIError.commandFailed(args: args, exitCode: out.exitCode, message: bestErrorMessage(out))
+            throw failureError(args: args, output: out)
         }
     }
 
@@ -286,7 +369,7 @@ public struct CLIRunner: Sendable {
         ]
         let out = try await run(args)
         if out.exitCode != 0 {
-            throw CLIError.commandFailed(args: args, exitCode: out.exitCode, message: bestErrorMessage(out))
+            throw failureError(args: args, output: out)
         }
     }
 

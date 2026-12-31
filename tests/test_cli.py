@@ -2,16 +2,21 @@ from __future__ import annotations
 
 import contextlib
 import datetime as dt
+import fcntl
+import http.server
 import importlib.machinery
 import importlib.util
 import io
 import json
 import os
 import plistlib
+import socketserver
+import sqlite3
 import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -47,11 +52,15 @@ class TestAgyAcctCli(unittest.TestCase):
         for p in (
             self.mod.ACCOUNTS_DIR,
             self.mod.META_FILE,
+            self.mod.SWITCH_LOCK_FILE,
             self.mod.ACTIVE_TOKEN_FILE,
             self.mod.APP2_TOKEN_FILE,
+            self.mod.APP2_DAEMON_DIR,
+            self.mod.CONVERSATIONS_DIR,
             self.mod.config_file_path(),
             self.mod.launchd_kc_plist_path(),
             self.mod.quota_cache_path(),
+            self.mod.stats_cache_path(),
         ):
             self.assertTrue(
                 str(p).startswith(self._tmp.name),
@@ -293,7 +302,7 @@ class TestAgyAcctCli(unittest.TestCase):
         help_txt = self.mod.build_parser().format_help()
         for hidden in ("_kc-apply", "_setup-aqua", "==SUPPRESS=="):
             self.assertNotIn(hidden, help_txt)
-        for cmd in ("list", "status", "all-status", "use", "set", "sync", "add", "save", "rm", "hosts", "init"):
+        for cmd in ("list", "status", "all-status", "use", "set", "sync", "add", "save", "rm", "hosts", "init", "quota", "meta", "config-export", "config-import", "stats"):
             self.assertIn(cmd, help_txt)
 
         defaults = self.mod.default_config()
@@ -885,6 +894,875 @@ print(json.dumps(payload))
         parsed_compact_frac = self.mod._parse_iso_dt("2026-12-28T12:00:00.123+0800")
         self.assertIsNotNone(parsed_compact_frac)
         self.assertEqual(parsed_compact_frac, dt.datetime(2026, 12, 28, 4, 0, 0, 123000, tzinfo=dt.timezone.utc))
+
+    # --- v0.3.0 tests ---
+
+    def test_switch_lock_contention_exit_5_and_symlink_refusal(self) -> None:
+        self._seed_accounts()
+        lock_path = self.mod.SWITCH_LOCK_FILE
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        ext_fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            fcntl.flock(ext_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            for argv in (
+                ["agy-acct", "use", "work"],
+                ["agy-acct", "save", "work"],
+                ["agy-acct", "meta", "work", "--note", "blocked"],
+            ):
+                err_buf = io.StringIO()
+                with mock.patch.object(sys, "argv", argv), contextlib.redirect_stderr(err_buf):
+                    rc = self.mod.main()
+                self.assertEqual(rc, 5, f"Expected exit 5 for {argv}, got {rc}: {err_buf.getvalue()}")
+        finally:
+            fcntl.flock(ext_fd, fcntl.LOCK_UN)
+            os.close(ext_fd)
+
+        # Lock file must NEVER be unlinked and must keep 0600 mode
+        self.assertTrue(lock_path.exists())
+        self.assertEqual(stat.S_IMODE(lock_path.stat().st_mode), 0o600)
+
+        # Symlink target refusal on credential write
+        real_target = self.tmp_path / "decoy.txt"
+        real_target.write_text("original", encoding="utf-8")
+        sym_path = self.tmp_path / "sym-token.json"
+        sym_path.symlink_to(real_target)
+        with self.assertRaises(RuntimeError):
+            self.mod.write_secret_text(sym_path, "overwrite")
+        self.assertEqual(real_target.read_text(encoding="utf-8"), "original")
+
+        # Symlink refusal on .switch.lock
+        lock_path.unlink()
+        lock_path.symlink_to(real_target)
+        with self.assertRaises(RuntimeError):
+            with self.mod.acquire_switch_lock():
+                pass
+
+    def test_macos_safe_switch_order_and_recovery_on_write_failure(self) -> None:
+        self._seed_accounts()
+        events: list[str] = []
+        app2_running = {"val": True}
+        ide_running = {"val": True}
+        hub_alive = {"val": True}
+        hub_spec = {
+            "pid": 42424,
+            "ppid": 1,
+            "standalone": True,
+            "argv": [str(self.tmp_path / ".local" / "bin" / "agy"), "--hub", "--app_data_dir=antigravity"],
+            "cwd": str(self.tmp_path),
+        }
+
+        def fake_subproc_run(cmd, *args, **kwargs):
+            if cmd[:2] == ["osascript", "-e"]:
+                script = cmd[2]
+                if '"Antigravity"' in script:
+                    events.append("quit-app2")
+                    app2_running["val"] = False
+                elif '"Antigravity IDE"' in script:
+                    events.append("quit-ide")
+                    ide_running["val"] = False
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+            if cmd[:2] == ["open", "-a"]:
+                target = cmd[2]
+                if "Antigravity IDE.app" in target:
+                    events.append("open-ide")
+                else:
+                    events.append("open-app2")
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        def fake_stop_hubs(hubs, timeout=5.0):
+            events.append("stop-hub")
+            hub_alive["val"] = False
+            return hubs, []
+
+        def fake_restart_hubs(hubs):
+            events.append("restart-hub")
+            hub_alive["val"] = True
+            return [55555]
+
+        def fake_write_cred(obj):
+            events.append("write-cred")
+
+        idle_hub = {
+            "hub_pids": [],
+            "live_hub_email": "work@example.com",
+            "live_hub_tier": "pro",
+            "live_hub_tier_name": "Google AI Pro",
+            "active_trajectories": 0,
+            "client_busy": False,
+            "rpc_unreachable": False,
+            "live_hub_count": 0,
+        }
+
+        buf = io.StringIO()
+        with mock.patch.object(self.mod, "is_macos", return_value=True), \
+             mock.patch.object(self.mod, "_process_uses_antigravity_app", return_value=False), \
+             mock.patch.object(self.mod, "probe_live_hub", return_value=idle_hub), \
+             mock.patch.object(self.mod, "find_macos_antigravity_pids", side_effect=lambda: [101] if app2_running["val"] else []), \
+             mock.patch.object(self.mod, "read_macos_ide_info", return_value={"installed": True, "ide_version": "2.10.0", "shares_login": True, "executable": "/Applications/Antigravity IDE.app/Contents/MacOS/Electron", "language_servers": []}), \
+             mock.patch.object(self.mod, "find_macos_ide_pids", side_effect=lambda: [202] if ide_running["val"] else []), \
+             mock.patch.object(self.mod, "find_standalone_agy_hubs", return_value=[hub_spec]), \
+             mock.patch.object(self.mod, "_stop_standalone_agy_hubs", side_effect=fake_stop_hubs), \
+             mock.patch.object(self.mod, "_restart_standalone_agy_hubs", side_effect=fake_restart_hubs), \
+             mock.patch.object(self.mod, "write_active_credential", side_effect=fake_write_cred), \
+             mock.patch.object(self.mod.subprocess, "run", side_effect=fake_subproc_run), \
+             mock.patch.object(sys, "argv", ["agy-acct", "use", "work", "--restart-app", "--json"]), \
+             contextlib.redirect_stdout(buf):
+            rc = self.mod.main()
+
+        self.assertEqual(rc, 0)
+        self.assertEqual(
+            events,
+            ["quit-app2", "quit-ide", "stop-hub", "write-cred", "restart-hub", "open-app2", "open-ide"],
+        )
+        res = json.loads(buf.getvalue())
+        self.assertEqual(
+            set(res.keys()),
+            {"host", "ok", "alias", "email", "credential_written", "reopen_status", "identity_confirmed", "detail"},
+        )
+        self.assertTrue(res["ok"])
+        self.assertTrue(res["credential_written"])
+        self.assertEqual(res["reopen_status"], "restarted")
+        self.assertTrue(res["identity_confirmed"])
+
+        # Recovery path: even if credential write fails, stopped hub + apps MUST be restarted
+        events.clear()
+        app2_running["val"] = True
+        ide_running["val"] = True
+        with mock.patch.object(self.mod, "is_macos", return_value=True), \
+             mock.patch.object(self.mod, "_process_uses_antigravity_app", return_value=False), \
+             mock.patch.object(self.mod, "probe_live_hub", return_value=idle_hub), \
+             mock.patch.object(self.mod, "find_macos_antigravity_pids", side_effect=lambda: [101] if app2_running["val"] else []), \
+             mock.patch.object(self.mod, "read_macos_ide_info", return_value={"installed": True, "ide_version": "2.10.0", "shares_login": True, "executable": "/Applications/Antigravity IDE.app/Contents/MacOS/Electron", "language_servers": []}), \
+             mock.patch.object(self.mod, "find_macos_ide_pids", side_effect=lambda: [202] if ide_running["val"] else []), \
+             mock.patch.object(self.mod, "find_standalone_agy_hubs", return_value=[hub_spec]), \
+             mock.patch.object(self.mod, "_stop_standalone_agy_hubs", side_effect=fake_stop_hubs), \
+             mock.patch.object(self.mod, "_restart_standalone_agy_hubs", side_effect=fake_restart_hubs), \
+             mock.patch.object(self.mod, "write_active_credential", side_effect=RuntimeError("keychain locked")), \
+             mock.patch.object(self.mod.subprocess, "run", side_effect=fake_subproc_run):
+            with self.assertRaises(RuntimeError):
+                self.mod.apply_local_switch("work", restart_app=True, quiet=True)
+        self.assertEqual(
+            events,
+            ["quit-app2", "quit-ide", "stop-hub", "restart-hub", "open-app2", "open-ide"],
+        )
+
+    def test_macos_quit_failed_and_quit_timeout_honest_reporting(self) -> None:
+        self._seed_accounts()
+        open_calls: list[list[str]] = []
+        idle_hub = {
+            "hub_pids": [], "live_hub_email": None, "live_hub_tier": None,
+            "live_hub_tier_name": None, "active_trajectories": 0,
+            "client_busy": False, "rpc_unreachable": False, "live_hub_count": 0,
+        }
+
+        def fake_run_fail(cmd, *args, **kwargs):
+            if cmd[:2] == ["open", "-a"]:
+                open_calls.append(cmd)
+            if cmd[:2] == ["osascript", "-e"]:
+                return subprocess.CompletedProcess(cmd, 1, "", "Not authorized")
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        with mock.patch.object(self.mod, "is_macos", return_value=True), \
+             mock.patch.object(self.mod, "_process_uses_antigravity_app", return_value=False), \
+             mock.patch.object(self.mod, "probe_live_hub", return_value=idle_hub), \
+             mock.patch.object(self.mod, "find_macos_antigravity_pids", return_value=[303]), \
+             mock.patch.object(self.mod, "read_macos_ide_info", return_value={"installed": False, "ide_version": None, "shares_login": False, "executable": None, "language_servers": []}), \
+             mock.patch.object(self.mod, "find_standalone_agy_hubs", return_value=[]), \
+             mock.patch.object(self.mod, "write_active_credential"), \
+             mock.patch.object(self.mod.subprocess, "run", side_effect=fake_run_fail):
+            self.assertEqual(self.mod.restart_macos_antigravity_app(timeout=0.05), "quit-failed")
+            self.assertEqual(open_calls, [])
+
+            buf = io.StringIO()
+            with mock.patch.object(sys, "argv", ["agy-acct", "use", "work", "--restart-app", "--json"]), \
+                 contextlib.redirect_stdout(buf):
+                rc = self.mod.main()
+            self.assertEqual(rc, 1)
+            res = json.loads(buf.getvalue())
+            self.assertFalse(res["ok"])
+            self.assertTrue(res["credential_written"])
+            self.assertEqual(res["reopen_status"], "quit-failed")
+            self.assertEqual(open_calls, [])
+
+        # Timeout case: osascript exits 0, but PID never exits
+        def fake_run_ok(cmd, *args, **kwargs):
+            if cmd[:2] == ["open", "-a"]:
+                open_calls.append(cmd)
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        with mock.patch.object(self.mod, "is_macos", return_value=True), \
+             mock.patch.object(self.mod, "_process_uses_antigravity_app", return_value=False), \
+             mock.patch.object(self.mod, "probe_live_hub", return_value=idle_hub), \
+             mock.patch.object(self.mod, "find_macos_antigravity_pids", return_value=[404]), \
+             mock.patch.object(self.mod, "read_macos_ide_info", return_value={"installed": False, "ide_version": None, "shares_login": False, "executable": None, "language_servers": []}), \
+             mock.patch.object(self.mod, "find_standalone_agy_hubs", return_value=[]), \
+             mock.patch.object(self.mod.subprocess, "run", side_effect=fake_run_ok), \
+             mock.patch.object(self.mod.time, "sleep"):
+            self.assertEqual(self.mod.restart_macos_antigravity_app(timeout=0.0), "quit-timeout")
+            self.assertEqual(open_calls, [])
+
+        # Partial quit-failed: App2 quits cleanly, IDE fails to quit -> MUST write credential BEFORE reopening App2, and NEVER launch IDE
+        partial_events: list[str] = []
+        app2_alive = {"val": True}
+
+        def fake_partial_run(cmd, *args, **kwargs):
+            if cmd[:2] == ["osascript", "-e"]:
+                if '"Antigravity"' in cmd[2]:
+                    partial_events.append("quit-app2")
+                    app2_alive["val"] = False
+                    return subprocess.CompletedProcess(cmd, 0, "", "")
+                if '"Antigravity IDE"' in cmd[2]:
+                    partial_events.append("quit-ide-fail")
+                    return subprocess.CompletedProcess(cmd, 1, "", "User canceled")
+            if cmd[:2] == ["open", "-a"]:
+                partial_events.append("open-ide" if "Antigravity IDE.app" in cmd[2] else "open-app2")
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        buf_partial = io.StringIO()
+        with mock.patch.object(self.mod, "is_macos", return_value=True), \
+             mock.patch.object(self.mod, "_process_uses_antigravity_app", return_value=False), \
+             mock.patch.object(self.mod, "probe_live_hub", return_value=idle_hub), \
+             mock.patch.object(self.mod, "find_macos_antigravity_pids", side_effect=lambda: [505] if app2_alive["val"] else []), \
+             mock.patch.object(self.mod, "read_macos_ide_info", return_value={"installed": True, "ide_version": "2.10.0", "shares_login": True, "executable": "/Applications/Antigravity IDE.app/Contents/MacOS/Electron", "language_servers": []}), \
+             mock.patch.object(self.mod, "find_macos_ide_pids", return_value=[606]), \
+             mock.patch.object(self.mod, "find_standalone_agy_hubs", return_value=[]), \
+             mock.patch.object(self.mod, "write_active_credential", side_effect=lambda _obj: partial_events.append("write-cred")), \
+             mock.patch.object(self.mod.subprocess, "run", side_effect=fake_partial_run), \
+             mock.patch.object(sys, "argv", ["agy-acct", "use", "work", "--restart-app", "--json"]), \
+             contextlib.redirect_stdout(buf_partial):
+            rc_partial = self.mod.main()
+        self.assertEqual(rc_partial, 1)
+        self.assertEqual(partial_events, ["quit-app2", "quit-ide-fail", "write-cred", "open-app2"])
+        res_partial = json.loads(buf_partial.getvalue())
+        self.assertFalse(res_partial["ok"])
+        self.assertTrue(res_partial["credential_written"])
+        self.assertEqual(res_partial["reopen_status"], "quit-failed")
+
+    def test_ide_detection_trusted_binaries_and_standalone_hub_filtering(self) -> None:
+        # Build fake Antigravity IDE.app bundle in temp dir
+        fake_ide = self.tmp_path / "Antigravity IDE.app"
+        exe_path = fake_ide / "Contents" / "MacOS" / "Electron"
+        exe_path.parent.mkdir(parents=True)
+        exe_path.write_text("#!/bin/sh\n", encoding="utf-8")
+        os.chmod(exe_path, 0o755)
+        ls_path = fake_ide / "Contents" / "Resources" / "bin" / "language_server"
+        ls_path.parent.mkdir(parents=True)
+        ls_path.write_text("#!/bin/sh\n", encoding="utf-8")
+        os.chmod(ls_path, 0o755)
+        with (fake_ide / "Contents" / "Info.plist").open("wb") as fh:
+            plistlib.dump({"CFBundleExecutable": "Electron", "CFBundleShortVersionString": "2.10.0"}, fh)
+        prod_path = fake_ide / "Contents" / "Resources" / "app" / "product.json"
+        prod_path.parent.mkdir(parents=True)
+        prod_path.write_text(json.dumps({"version": "1.107.0", "ideVersion": "2.10.0"}), encoding="utf-8")
+
+        info_new = self.mod.read_macos_ide_info(fake_ide)
+        self.assertTrue(info_new["installed"])
+        self.assertEqual(info_new["ide_version"], "2.10.0")
+        self.assertTrue(info_new["shares_login"])
+        self.assertEqual(info_new["executable"], str(exe_path))
+        self.assertIn(str(ls_path), info_new["language_servers"])
+
+        prod_path.write_text(json.dumps({"ideVersion": "2.5.9"}), encoding="utf-8")
+        info_old = self.mod.read_macos_ide_info(fake_ide)
+        self.assertFalse(info_old["shares_login"])
+
+        with mock.patch.object(self.mod, "IDE_APP_PATH", fake_ide):
+            trusted = self.mod._trusted_agy_binaries()
+        self.assertIn(str(exe_path), trusted)
+        self.assertIn(str(ls_path), trusted)
+
+        # Standalone vs child hub classification for both ~/.local/bin/agy and ~/.gemini/bin/agy
+        fake_ps = "\n".join([
+            f" 1001     1 {self.tmp_path}/.local/bin/agy --hub --app_data_dir=antigravity",
+            f" 1002     1 {self.tmp_path}/.gemini/bin/agy --hub --app_data_dir antigravity",
+            f" 1003   788 {self.tmp_path}/.local/bin/agy --hub --app_data_dir=antigravity",
+            f" 1004     1 {self.tmp_path}/.local/bin/agy --version",
+        ])
+        with mock.patch.object(self.mod.subprocess, "run", return_value=subprocess.CompletedProcess(["ps"], 0, fake_ps, "")), \
+             mock.patch.object(self.mod, "_get_process_cwd", return_value=str(self.tmp_path)):
+            hubs = self.mod.find_standalone_agy_hubs()
+        by_pid = {h["pid"]: h for h in hubs}
+        self.assertEqual(sorted(by_pid.keys()), [1001, 1002, 1003])
+        self.assertTrue(by_pid[1001]["standalone"])
+        self.assertTrue(by_pid[1002]["standalone"])
+        self.assertFalse(by_pid[1003]["standalone"])
+
+        # Keychain ACL hardening uses stdin (`security -i`) and includes -T flags
+        seen_cmds: list[tuple[list[str], str | None]] = []
+
+        def fake_sec(cmd, *args, **kwargs):
+            seen_cmds.append((cmd, kwargs.get("input")))
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        with mock.patch.object(self.mod, "IDE_APP_PATH", fake_ide), \
+             mock.patch.object(self.mod.subprocess, "run", side_effect=fake_sec):
+            self.mod._write_keychain_direct({"id_token_email": "work@example.com", "token": {"refresh_token": "secret-rt"}}, harden_acl=True)
+        sec_i_calls = [(c, inp) for c, inp in seen_cmds if c == ["/usr/bin/security", "-i"]]
+        self.assertEqual(len(sec_i_calls), 1)
+        self.assertNotIn("secret-rt", " ".join(sec_i_calls[0][0]))
+        self.assertIn(f'-T "{exe_path}"', sec_i_calls[0][1] or "")
+
+    def test_daemon_hub_loopback_rpc_status_busy_guard_and_tier_cache(self) -> None:
+        self._seed_accounts()
+        csrf_secret = "csrf-super-secret-token-never-log"
+        rpc_state = {
+            "status_code": 200,
+            "running": 1,
+            "email": "work@example.com",
+            "tier_id": "g1-ultra-tier",
+            "tier_name": "Google AI Ultra",
+            "plan_name": "Ultra",
+            "seen_headers": [],
+        }
+
+        class MockHubHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, format, *args):
+                return
+
+            def do_POST(self):
+                rpc_state["seen_headers"].append((
+                    self.path,
+                    self.headers.get("Connect-Protocol-Version"),
+                    self.headers.get("x-codeium-csrf-token"),
+                ))
+                if self.headers.get("x-codeium-csrf-token") != csrf_secret:
+                    self.send_response(403)
+                    self.end_headers()
+                    return
+                if rpc_state["status_code"] != 200:
+                    self.send_response(rpc_state["status_code"])
+                    self.end_headers()
+                    return
+                if self.path.endswith("/GetUserStatus"):
+                    body = {
+                        "userStatus": {
+                            "email": rpc_state["email"],
+                            "userTier": {"id": rpc_state["tier_id"], "name": rpc_state["tier_name"]},
+                            "planStatus": {"planInfo": {"planName": rpc_state["plan_name"]}},
+                        }
+                    }
+                elif self.path.endswith("/GetAllCascadeTrajectories"):
+                    summaries = {"t-idle": {"status": "CASCADE_RUN_STATUS_IDLE"}}
+                    for i in range(rpc_state["running"]):
+                        summaries[f"t-run-{i}"] = {"status": "CASCADE_RUN_STATUS_RUNNING"}
+                    body = {"trajectorySummaries": summaries}
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+                    return
+                raw = json.dumps(body).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+        class ReusableTCPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
+            daemon_threads = True
+
+        server = ReusableTCPServer(("127.0.0.1", 0), MockHubHandler)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            self.mod.APP2_DAEMON_DIR.mkdir(parents=True, exist_ok=True)
+            # Dead PID file -> skipped cleanly
+            self.mod.write_secret_json(
+                self.mod.APP2_DAEMON_DIR / "hub_dead.json",
+                {"pid": 99999999, "httpPort": port, "csrfToken": csrf_secret},
+            )
+            # World-readable file -> skipped cleanly
+            bad_perm = self.mod.APP2_DAEMON_DIR / "hub_badperm.json"
+            bad_perm.write_text(json.dumps({"pid": os.getpid(), "httpPort": port, "csrfToken": csrf_secret}), encoding="utf-8")
+            os.chmod(bad_perm, 0o644)
+            # Valid 0600 live hub file
+            self.mod.write_secret_json(
+                self.mod.APP2_DAEMON_DIR / "hub_live.json",
+                {"pid": os.getpid(), "httpPort": port, "csrfToken": csrf_secret},
+            )
+
+            live_tok = {"auth_method": "consumer", "id_token_email": "work@example.com", "token": {"refresh_token": "rt-work"}}
+            self.mod.write_secret_json(self.mod.ACTIVE_TOKEN_FILE, live_tok)
+            self.mod.write_secret_json(self.mod.APP2_TOKEN_FILE, live_tok)
+
+            with mock.patch.object(self.mod, "_validate_hub_process", side_effect=lambda p: p == os.getpid()), \
+                 mock.patch.object(self.mod, "is_macos", return_value=True), \
+                 mock.patch.object(self.mod, "read_keychain_with_status", return_value=(live_tok, None)), \
+                 mock.patch.object(self.mod, "find_macos_antigravity_pids", return_value=[777]), \
+                 mock.patch.object(self.mod, "find_macos_ide_pids", return_value=[888]), \
+                 mock.patch.object(self.mod, "read_macos_ide_info", return_value={"installed": True, "ide_version": "2.10.0", "shares_login": True, "executable": "/x", "language_servers": []}), \
+                 mock.patch.object(self.mod, "find_standalone_agy_hubs", return_value=[]):
+                st_buf = io.StringIO()
+                with contextlib.redirect_stdout(st_buf):
+                    rc = self.mod.cmd_status(type("A", (), {"json": True})())
+                self.assertEqual(rc, 0)
+                raw_json = st_buf.getvalue()
+                self.assertNotIn(csrf_secret, raw_json)
+                st = json.loads(raw_json)
+                self.assertEqual(st["ide_pids"], [888])
+                self.assertEqual(st["ide_version"], "2.10.0")
+                self.assertEqual(st["hub_pids"], [os.getpid()])
+                self.assertEqual(st["live_hub_email"], "work@example.com")
+                self.assertEqual(st["live_hub_tier"], "ultra")
+                self.assertEqual(st["live_hub_tier_name"], "Google AI Ultra")
+                self.assertEqual(st["active_trajectories"], 1)
+                self.assertTrue(st["client_busy"])
+                self.assertTrue(st["identity_confirmed"])
+
+                # Verify hub tier was cached into .meta.json and surfaced by list --json
+                meta = self.mod.load_meta()
+                self.assertEqual(meta["work"]["hub_tier"], "ultra")
+                list_buf = io.StringIO()
+                with mock.patch.object(self.mod, "read_active_credential", return_value=live_tok), \
+                     contextlib.redirect_stdout(list_buf):
+                    self.assertEqual(self.mod.cmd_list(type("A", (), {"json": True})()), 0)
+                by_alias = {x["alias"]: x for x in json.loads(list_buf.getvalue())}
+                self.assertEqual(by_alias["work"]["tier"], "ultra")
+                self.assertEqual(by_alias["work"]["tier_label"], "Ultra")
+                self.assertEqual(by_alias["work"]["tier_source"], "hub")
+
+                # Busy guard MUST skip quitting when active_trajectories > 0
+                with mock.patch.object(self.mod, "_process_uses_antigravity_app", return_value=False):
+                    self.assertEqual(self.mod.restart_macos_antigravity_app(), "skipped-busy-hub")
+
+                # Fail-closed: unreachable live hub RPC MUST also return skipped-busy-hub
+                rpc_state["status_code"] = 500
+                with mock.patch.object(self.mod, "_process_uses_antigravity_app", return_value=False):
+                    hub_probe = self.mod.probe_live_hub()
+                    self.assertTrue(hub_probe["client_busy"])
+                    self.assertTrue(hub_probe["rpc_unreachable"])
+                    self.assertEqual(self.mod.restart_macos_antigravity_app(), "skipped-busy-hub")
+
+                # Idle live hub (0 running trajectories) -> client_busy == False
+                rpc_state["status_code"] = 200
+                rpc_state["running"] = 0
+                hub_idle = self.mod.probe_live_hub()
+                self.assertFalse(hub_idle["client_busy"])
+                self.assertEqual(hub_idle["active_trajectories"], 0)
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_canonical_pool_tagging_and_dedicated_pool_isolation(self) -> None:
+        raw_payload = {
+            "status": "SUCCESS",
+            "command": {
+                "name": "usage",
+                "data": {
+                    "groups": [
+                        {
+                            "name": "Gemini Models",
+                            "buckets": [
+                                {"id": "gemini-argon-weekly", "name": "Argon Weekly", "window": "weekly", "remaining_fraction": 1.0, "reset_time": None, "description": ""},
+                                {"id": "gemini-carbon-5h", "name": "Carbon 5h", "window": "5h", "remaining_fraction": 0.0, "reset_time": "2026-12-27T01:00:00Z", "description": "used"},
+                                {"id": "gemini-weekly", "name": "Weekly Limit", "window": "weekly", "remaining_fraction": 0.4, "reset_time": "2026-12-28T00:00:00Z", "description": "used"},
+                                {"id": "gemini-5h", "name": "Five Hour", "window": "5h", "remaining_fraction": 0.8, "reset_time": "2026-12-27T05:00:00Z", "description": "used"},
+                            ],
+                        },
+                        {
+                            "name": "Claude and GPT models",
+                            "buckets": [
+                                {"id": "3p-weekly", "name": "Weekly", "window": "weekly", "remaining_fraction": 0.9, "reset_time": None, "description": "used"},
+                            ],
+                        },
+                        {
+                            "name": "Experimental",
+                            "buckets": [
+                                {"id": "misc-bucket", "name": "Misc", "window": "daily", "remaining_fraction": 0.5},
+                            ],
+                        },
+                    ]
+                },
+            },
+        }
+        groups = self.mod._normalize_usage(raw_payload)
+        assert groups is not None
+        pools = {b["id"]: b["pool"] for g in groups for b in g["buckets"]}
+        self.assertEqual(pools["gemini-argon-weekly"], "gemini-dedicated")
+        self.assertEqual(pools["gemini-carbon-5h"], "gemini-dedicated")
+        self.assertEqual(pools["gemini-weekly"], "gemini-shared")
+        self.assertEqual(pools["gemini-5h"], "gemini-shared")
+        self.assertEqual(pools["3p-weekly"], "claude-gpt")
+        self.assertEqual(pools["misc-bucket"], "other")
+
+        entry = {"alias": "iso", "ok": True, "stale": False, "groups": groups}
+        # Shared Gemini weekly MUST pick gemini-weekly (0.4), NOT gemini-argon-weekly (1.0 Ready)!
+        weekly = self.mod._gemini_weekly_bucket(entry)
+        assert weekly is not None
+        self.assertEqual(weekly["id"], "gemini-weekly")
+        self.assertFalse(self.mod._is_gemini_ready(entry))
+        self.assertFalse(self.mod._is_gemini_weekly_ready(entry))
+        # Shared effective fraction MUST ignore 0.0 gemini-carbon-5h dedicated bucket
+        self.assertAlmostEqual(self.mod._quota_group_effective_fraction(entry, "gemini"), 0.4)
+
+    def test_tier_detection_pro_first_7_tier_cd_sort_and_ready_scope(self) -> None:
+        # 1. Structural & precedence tier detection
+        pro_entry = self._make_quota_entry("p", gem_weekly_rf=0.5, gem_5h_rf=0.8, claude_rf=0.9)
+        free_entry = {
+            "alias": "f", "ok": True, "stale": False,
+            "groups": [{
+                "name": "Gemini Models",
+                "buckets": [{"id": "gemini-weekly", "window": "weekly", "pool": "gemini-shared", "remaining_fraction": 0.5, "disabled": False, "description": "used", "reset_time": "2026-12-28T00:00:00Z"}],
+            }],
+        }
+        empty_entry = {"alias": "e", "ok": False, "stale": False, "groups": []}
+
+        self.assertEqual(self.mod.infer_account_tier({}, pro_entry), ("pro", "Pro", "inferred"))
+        self.assertEqual(self.mod.infer_account_tier({}, free_entry), ("free", "Free", "inferred"))
+        self.assertEqual(self.mod.infer_account_tier({}, empty_entry), ("unknown", "", "none"))
+        self.assertEqual(self.mod.infer_account_tier({"hub_tier": "ultra"}, free_entry), ("ultra", "Ultra", "hub"))
+        self.assertEqual(self.mod.infer_account_tier({"hub_tier": "ultra", "tier_override": "free"}, pro_entry), ("free", "Free", "manual"))
+
+        # 2. Exact 7-tier CD sorting with --pro-first
+        def mk(alias, tier, disabled=False, **kw):
+            e = self._make_quota_entry(alias, **kw)
+            e["tier"] = tier
+            e["disabled"] = disabled
+            return e
+
+        items = [
+            mk("t7_dis_pro", "pro", disabled=True, gem_weekly_rf=0.9, gem_weekly_reset="2026-12-26T01:00:00Z"),
+            mk("t6_err_pro", "pro", ok=False, error="timeout"),
+            mk("t5_dep_free_same", "free", gem_weekly_rf=0.0, gem_weekly_reset="2026-12-28T00:00:00Z"),
+            mk("t5_dep_pro_same", "pro", gem_weekly_rf=0.003, gem_weekly_reset="2026-12-28T00:00:00Z"),
+            mk("t5_dep_free_soon", "free", gem_weekly_rf=0.0, gem_weekly_reset="2026-12-27T00:00:00Z"),
+            mk("t4_free_ready", "free", gem_weekly_rf=1.0, gem_weekly_reset=None, gem_weekly_desc=""),
+            mk("t3_free_cd", "free", gem_weekly_rf=0.5, gem_weekly_reset="2026-12-27T01:00:00Z"),
+            mk("t2_pro_ready", "pro", gem_weekly_rf=1.0, gem_weekly_reset=None, gem_weekly_desc=""),
+            mk("t1_ultra_cd_later", "ultra", gem_weekly_rf=0.8, gem_weekly_reset="2026-12-29T00:00:00Z"),
+            mk("t1_pro_cd_early", "pro", gem_weekly_rf=0.3, gem_weekly_reset="2026-12-27T12:00:00Z"),
+        ]
+        ordered_pf = [a["alias"] for a in self.mod._sort_quota_accounts(items, sort_mode="cd", pro_first=True)]
+        self.assertEqual(
+            ordered_pf,
+            [
+                "t1_pro_cd_early",
+                "t1_ultra_cd_later",
+                "t2_pro_ready",
+                "t3_free_cd",
+                "t4_free_ready",
+                "t5_dep_free_soon",
+                "t5_dep_pro_same",
+                "t5_dep_free_same",
+                "t6_err_pro",
+                "t7_dis_pro",
+            ],
+        )
+
+        # Without pro_first: Free earlier CD beats Pro later CD, disabled still last
+        ordered_no_pf = [a["alias"] for a in self.mod._sort_quota_accounts(items, sort_mode="cd", pro_first=False)]
+        self.assertEqual(ordered_no_pf[0], "t3_free_cd")
+        self.assertEqual(ordered_no_pf[-1], "t7_dis_pro")
+
+        # Non-cd sort modes with pro_first=True: Paid before Free, disabled at bottom
+        ordered_name_pf = [a["alias"] for a in self.mod._sort_quota_accounts(items, sort_mode="name", pro_first=True)]
+        self.assertEqual(ordered_name_pf[-1], "t7_dis_pro")
+        paid_idx = [i for i, a in enumerate(ordered_name_pf[:-1]) if a in ("t1_pro_cd_early", "t1_ultra_cd_later", "t2_pro_ready", "t5_dep_pro_same", "t6_err_pro")]
+        free_idx = [i for i, a in enumerate(ordered_name_pf[:-1]) if a in ("t3_free_cd", "t4_free_ready", "t5_dep_free_soon", "t5_dep_free_same")]
+        self.assertLess(max(paid_idx), min(free_idx))
+
+        # 3. --ready-scope gemini vs any (CLI integration with quota cache)
+        now_iso = dt.datetime.now(dt.timezone.utc).isoformat()
+        self._seed_quota_account("gem_ready", "gem_ready@example.com", "rt-gr")
+        self._seed_quota_account("claude_only_ready", "claude_only_ready@example.com", "rt-cr")
+        self._seed_quota_account("paused_ready", "paused_ready@example.com", "rt-pr")
+        self.mod.save_meta({"paused_ready": {"email": "paused_ready@example.com", "disabled": True}})
+        cache_accts = {}
+        for alias, rt, gw_rf, gw_desc, h_rf, h_desc, c_rf in [
+            ("gem_ready", "rt-gr", 1.0, "", 1.0, "", 0.3),
+            ("claude_only_ready", "rt-cr", 0.4, "used", 0.5, "used", 1.0),
+            ("paused_ready", "rt-pr", 1.0, "", 1.0, "", 1.0),
+        ]:
+            obj = {"auth_method": "consumer", "id_token_email": f"{alias}@example.com", "token": {"refresh_token": rt}}
+            e = self._make_quota_entry(alias, gem_weekly_rf=gw_rf, gem_weekly_desc=gw_desc, gem_5h_rf=h_rf, gem_5h_desc=h_desc, claude_rf=c_rf)
+            e["fetched_at"] = now_iso
+            e["rt_hash"] = self.mod.token_hash(obj)
+            cache_accts[alias] = e
+        self.mod._save_quota_cache({"accounts": cache_accts})
+
+        with mock.patch.object(self.mod, "read_active_credential", return_value=None):
+            b_gem = io.StringIO()
+            with mock.patch.object(sys, "argv", ["agy-acct", "quota", "--ready-only", "--json"]), contextlib.redirect_stdout(b_gem):
+                self.assertEqual(self.mod.main(), 0)
+            self.assertEqual([a["alias"] for a in json.loads(b_gem.getvalue())["accounts"]], ["gem_ready"])
+
+            b_any = io.StringIO()
+            with mock.patch.object(sys, "argv", ["agy-acct", "quota", "--ready-only", "--ready-scope", "any", "--json"]), contextlib.redirect_stdout(b_any):
+                self.assertEqual(self.mod.main(), 0)
+            self.assertEqual([a["alias"] for a in json.loads(b_any.getvalue())["accounts"]], ["claude_only_ready", "gem_ready"])
+
+    def test_quota_live_token_rotation_writes_back(self) -> None:
+        log_path = self.tmp_path / "agy_calls.jsonl"
+        self._install_fake_agy(log_path)
+        self._seed_quota_account("acctrotlive", "rotate@example.com", "rt-old-live")
+        self.mod.save_meta({"acctrotlive": {"email": "rotate@example.com", "note": "Keep my note", "tier_override": "pro"}})
+        live_tok = {"auth_method": "consumer", "id_token_email": "rotate@example.com", "token": {"refresh_token": "rt-old-live"}}
+        self.mod.write_secret_json(self.mod.ACTIVE_TOKEN_FILE, live_tok)
+
+        buf = io.StringIO()
+        with mock.patch.object(self.mod, "is_macos", return_value=False), \
+             mock.patch.object(sys, "argv", ["agy-acct", "quota", "--json"]), \
+             contextlib.redirect_stdout(buf):
+            rc = self.mod.main()
+
+        self.assertEqual(rc, 0)
+        acct = json.loads(buf.getvalue())["accounts"][0]
+        self.assertEqual(acct["source"], "live")
+        self.assertTrue(acct["token_rotated"])
+        saved = json.loads((self.mod.ACCOUNTS_DIR / "acctrotlive.json").read_text(encoding="utf-8"))
+        self.assertEqual(saved["token"]["refresh_token"], "rt-rotated")
+        # Metadata must be preserved across rotation write-back
+        meta = self.mod.load_meta()
+        self.assertEqual(meta["acctrotlive"]["note"], "Keep my note")
+        self.assertEqual(meta["acctrotlive"]["tier_override"], "pro")
+
+    def test_meta_governance_and_non_secret_config_export_import(self) -> None:
+        self._seed_accounts()
+        # Add hosts config first
+        self.mod.cmd_init(type("A", (), {
+            "non_interactive": True,
+            "self_host": "macbook",
+            "hosts": "macbook,devbox",
+            "launchd_label": None,
+        })())
+        self.mod.cmd_hosts(type("A", (), {"hosts_cmd": "add", "name": "devbox", "ssh_target": "devbox-ssh", "alias": "db"})())
+
+        # Update meta via CLI
+        buf1 = io.StringIO()
+        with mock.patch.object(sys, "argv", ["agy-acct", "meta", "work", "--note", "Primary Pro", "--disable", "--tier", "ultra", "--json"]), \
+             contextlib.redirect_stdout(buf1):
+            self.assertEqual(self.mod.main(), 0)
+        m1 = json.loads(buf1.getvalue())
+        self.assertEqual(m1["alias"], "work")
+        self.assertEqual(m1["note"], "Primary Pro")
+        self.assertTrue(m1["disabled"])
+        self.assertEqual(m1["tier"], "ultra")
+        self.assertEqual(m1["tier_label"], "Ultra")
+        self.assertEqual(m1["tier_source"], "manual")
+        self.assertEqual(m1["tier_override"], "ultra")
+
+        # Verify cmd_save preserves note/disabled/tier_override
+        tok_w = {"auth_method": "consumer", "id_token_email": "work@example.com", "token": {"refresh_token": "rt-work-2"}}
+        with mock.patch.object(self.mod, "is_macos", return_value=False), \
+             mock.patch.object(self.mod, "read_active_credential", return_value=tok_w):
+            self.assertEqual(self.mod.cmd_save(type("A", (), {"alias": "work", "email": None, "json": False})()), 0)
+        meta_after_save = self.mod.load_meta()["work"]
+        self.assertEqual(meta_after_save["note"], "Primary Pro")
+        self.assertTrue(meta_after_save["disabled"])
+        self.assertEqual(meta_after_save["tier_override"], "ultra")
+
+        # Export non-secret config to file and verify ZERO secrets
+        export_path = self.tmp_path / "exported-config.json"
+        with mock.patch.object(sys, "argv", ["agy-acct", "config-export", "--output", str(export_path)]), \
+             contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(self.mod.main(), 0)
+        exported_text = export_path.read_text(encoding="utf-8")
+        for forbidden in ("refresh_token", "rt-work", "rt-personal", "rt-backup", "work@example.com", "access_token"):
+            self.assertNotIn(forbidden, exported_text)
+        exported = json.loads(exported_text)
+        self.assertEqual(exported["schema_version"], 1)
+        self.assertEqual(exported["config"]["self_host"], "macbook")
+        self.assertEqual(exported["account_meta"]["work"], {"note": "Primary Pro", "disabled": True, "tier_override": "ultra"})
+
+        # Reset config & meta, then import and verify restoration without touching tokens
+        self.mod.config_file_path().unlink()
+        self.mod.save_meta({"work": {"email": "work@example.com", "updated_at": "2026-12-01T00:00:00Z"}})
+        imp_buf = io.StringIO()
+        with mock.patch.object(sys, "argv", ["agy-acct", "config-import", str(export_path), "--json"]), \
+             contextlib.redirect_stdout(imp_buf):
+            self.assertEqual(self.mod.main(), 0)
+        imp_res = json.loads(imp_buf.getvalue())
+        self.assertTrue(imp_res["ok"])
+        self.assertEqual(self.mod.load_config()["hosts"], ["macbook", "devbox"])
+        self.assertEqual(self.mod.load_config()["ssh_targets"]["devbox"], "devbox-ssh")
+        restored_meta = self.mod.load_meta()["work"]
+        self.assertEqual(restored_meta["note"], "Primary Pro")
+        self.assertTrue(restored_meta["disabled"])
+        self.assertEqual(restored_meta["tier_override"], "ultra")
+        self.assertEqual(restored_meta["email"], "work@example.com")
+        # Token file remains untouched
+        self.assertEqual(
+            json.loads((self.mod.ACCOUNTS_DIR / "work.json").read_text(encoding="utf-8"))["token"]["refresh_token"],
+            "rt-work-2",
+        )
+
+        # Clear note, re-enable, reset tier to auto
+        buf2 = io.StringIO()
+        with mock.patch.object(sys, "argv", ["agy-acct", "meta", "work", "--note", "", "--enable", "--tier", "auto", "--json"]), \
+             contextlib.redirect_stdout(buf2):
+            self.assertEqual(self.mod.main(), 0)
+        m2 = json.loads(buf2.getvalue())
+        self.assertEqual(m2["note"], "")
+        self.assertFalse(m2["disabled"])
+        self.assertIsNone(m2["tier_override"])
+
+        # Invalid schema_version rejected with exit code 2
+        bad_file = self.tmp_path / "bad-export.json"
+        bad_file.write_text(json.dumps({"schema_version": 99}), encoding="utf-8")
+        with mock.patch.object(sys, "argv", ["agy-acct", "config-import", str(bad_file)]), \
+             contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(self.mod.main(), 2)
+
+    @staticmethod
+    def _pb_varint(val: int) -> bytes:
+        out = bytearray()
+        v = int(val)
+        while True:
+            b = v & 0x7F
+            v >>= 7
+            if v:
+                out.append(b | 0x80)
+            else:
+                out.append(b)
+                return bytes(out)
+
+    def _pb_field_varint(self, fnum: int, val: int) -> bytes:
+        return self._pb_varint((fnum << 3) | 0) + self._pb_varint(val)
+
+    def _pb_field_bytes(self, fnum: int, data: bytes) -> bytes:
+        return self._pb_varint((fnum << 3) | 2) + self._pb_varint(len(data)) + data
+
+    def _make_pb_duration(self, ms: float) -> bytes:
+        secs = int(ms // 1000)
+        nanos = int(round((ms - secs * 1000) * 1_000_000))
+        return self._pb_field_varint(1, secs) + self._pb_field_varint(2, nanos)
+
+    def _make_pb_gen_metadata(
+        self,
+        *,
+        step_uuid: str,
+        model: str,
+        inp: int,
+        out: int,
+        cache_read: int,
+        ttft_ms: float,
+        stream_ms: float,
+    ) -> bytes:
+        usage = b""
+        if inp:
+            usage += self._pb_field_varint(2, inp)
+        if out:
+            usage += self._pb_field_varint(3, out)
+        if cache_read:
+            usage += self._pb_field_varint(5, cache_read)
+        inner = (
+            self._pb_field_bytes(4, usage)
+            + self._pb_field_bytes(11, self._make_pb_duration(ttft_ms))
+            + self._pb_field_bytes(12, self._make_pb_duration(stream_ms))
+            + self._pb_field_bytes(19, model.encode("utf-8"))
+        )
+        return self._pb_field_bytes(1, inner) + self._pb_field_bytes(4, step_uuid.encode("utf-8"))
+
+    def _make_pb_step_metadata(self, *, step_uuid: str, ts_secs: int) -> bytes:
+        ts_pb = self._pb_field_varint(1, ts_secs)
+        return self._pb_field_bytes(1, ts_pb) + self._pb_field_bytes(12, step_uuid.encode("utf-8"))
+
+    def test_offline_stats_sqlite_wal_protobuf_and_cache(self) -> None:
+        conv_dir = self.mod.CONVERSATIONS_DIR
+        conv_dir.mkdir(parents=True, exist_ok=True)
+        now_ts = int(dt.datetime.now(dt.timezone.utc).timestamp())
+        old_ts = now_ts - 15 * 86400
+
+        # DB 1: WAL mode with active uncommitted frames in -wal (must be read via temp copy, NEVER modified)
+        db1 = conv_dir / "conv_recent.db"
+        conn1 = sqlite3.connect(str(db1))
+        conn1.execute("PRAGMA journal_mode=WAL")
+        conn1.execute("PRAGMA wal_autocheckpoint=0")
+        conn1.execute("CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type TEXT, metadata BLOB)")
+        conn1.execute("CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB)")
+        u1 = "11111111-1111-1111-1111-111111111111"
+        u2 = "22222222-2222-2222-2222-222222222222"
+        u_tool = "33333333-3333-3333-3333-333333333333"
+        u_empty = "44444444-4444-4444-4444-444444444444"
+        conn1.execute("INSERT INTO steps VALUES (0, 'PLANNER_RESPONSE', ?)", (self._make_pb_step_metadata(step_uuid=u1, ts_secs=now_ts - 100),))
+        conn1.execute("INSERT INTO steps VALUES (1, 'PLANNER_RESPONSE', ?)", (self._make_pb_step_metadata(step_uuid=u2, ts_secs=now_ts - 50),))
+        conn1.execute("INSERT INTO steps VALUES (2, 'TOOL_CALL', ?)", (self._make_pb_step_metadata(step_uuid=u_tool, ts_secs=now_ts - 40),))
+        conn1.execute("INSERT INTO steps VALUES (3, 'PLANNER_RESPONSE', ?)", (self._make_pb_step_metadata(step_uuid=u_empty, ts_secs=now_ts - 30),))
+        conn1.execute("INSERT INTO gen_metadata VALUES (0, ?)", (self._make_pb_gen_metadata(step_uuid=u1, model="gemini-4-neon", inp=2000, out=200, cache_read=8000, ttft_ms=1000.0, stream_ms=1000.0),))
+        conn1.execute("INSERT INTO gen_metadata VALUES (1, ?)", (self._make_pb_gen_metadata(step_uuid=u2, model="claude-opus-5-5-medium", inp=1000, out=100, cache_read=9000, ttft_ms=2000.0, stream_ms=1000.0),))
+        conn1.execute("INSERT INTO gen_metadata VALUES (2, ?)", (self._make_pb_gen_metadata(step_uuid=u_tool, model="gemini-4-neon", inp=9999, out=999, cache_read=0, ttft_ms=500.0, stream_ms=500.0),))
+        conn1.execute("INSERT INTO gen_metadata VALUES (3, ?)", (self._make_pb_gen_metadata(step_uuid=u_empty, model="unknown", inp=0, out=0, cache_read=0, ttft_ms=0.0, stream_ms=0.0),))
+        conn1.commit()
+        # Keep a reader connection open briefly or verify -wal exists with data before closing without checkpoint
+        wal1 = Path(f"{db1}-wal")
+        self.assertTrue(wal1.exists() and wal1.stat().st_size > 0)
+
+        # DB 2: 15 days old (outside 7d, inside 30d) without steps table (schema fallback!)
+        db2 = conv_dir / "conv_15d.db"
+        conn2 = sqlite3.connect(str(db2))
+        conn2.execute("CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB)")
+        conn2.execute("INSERT INTO gen_metadata VALUES (0, ?)", (self._make_pb_gen_metadata(step_uuid="55555555-5555-5555-5555-555555555555", model="gemini-4-neon", inp=500, out=50, cache_read=1500, ttft_ms=1500.0, stream_ms=500.0),))
+        conn2.commit()
+        conn2.close()
+        os.utime(db2, (old_ts, old_ts))
+
+        # DB 3: corrupt non-SQLite file (must be skipped cleanly)
+        (conv_dir / "corrupt.db").write_bytes(b"not a sqlite db")
+
+        try:
+            # Snapshot exact mtime_ns/size of DB 1 + WAL before running stats
+            pre_stats = {
+                p.name: (p.stat().st_mtime_ns, p.stat().st_size)
+                for p in (db1, wal1)
+                if p.exists()
+            }
+
+            buf7 = io.StringIO()
+            with mock.patch.object(sys, "argv", ["agy-acct", "stats", "--days", "7", "--json"]), \
+                 contextlib.redirect_stdout(buf7):
+                self.assertEqual(self.mod.main(), 0)
+            rep7 = json.loads(buf7.getvalue())
+            self.assertEqual(rep7["version"], self.mod.__version__)
+            self.assertEqual(rep7["days"], "7")
+            self.assertEqual(rep7["conversations_scanned"], 1)
+            self.assertEqual(rep7["generations_count"], 2)
+            self.assertEqual(rep7["total_input_tokens"], 3000)
+            self.assertEqual(rep7["total_output_tokens"], 300)
+            self.assertEqual(rep7["total_cache_read_tokens"], 17000)
+            # cache_hit_rate = 17000 / (3000 + 17000) = 0.85
+            self.assertAlmostEqual(rep7["cache_hit_rate"], 0.85, places=4)
+            # median([1000, 2000]) = 1500.0, median([200.0, 100.0]) = 150.0
+            self.assertAlmostEqual(rep7["median_ttft_ms"], 1500.0, places=1)
+            self.assertAlmostEqual(rep7["median_tok_per_sec"], 150.0, places=1)
+            self.assertEqual(len(rep7["models"]), 2)
+
+            # Verify source DB + WAL were NOT modified
+            post_stats = {
+                p.name: (p.stat().st_mtime_ns, p.stat().st_size)
+                for p in (db1, wal1)
+                if p.exists()
+            }
+            self.assertEqual(pre_stats, post_stats)
+
+            # Second run MUST hit incremental cache without rescanning db1
+            self.assertTrue(self.mod.stats_cache_path().exists())
+            with mock.patch.object(self.mod, "_scan_conversation_db", side_effect=AssertionError("should use cache")):
+                rep7_cached = self.mod.collect_local_stats(days="7")
+            self.assertEqual(rep7_cached["generations_count"], 2)
+
+            # --days 30 includes DB 2
+            buf30 = io.StringIO()
+            with mock.patch.object(sys, "argv", ["agy-acct", "stats", "--days", "30", "--json"]), \
+                 contextlib.redirect_stdout(buf30):
+                self.assertEqual(self.mod.main(), 0)
+            rep30 = json.loads(buf30.getvalue())
+            self.assertEqual(rep30["conversations_scanned"], 2)
+            self.assertEqual(rep30["generations_count"], 3)
+            self.assertEqual(rep30["total_input_tokens"], 3500)
+
+            # Plain text output succeeds and has zero currency/pricing symbols
+            buf_txt = io.StringIO()
+            with mock.patch.object(sys, "argv", ["agy-acct", "stats", "--days", "all"]), \
+                 contextlib.redirect_stdout(buf_txt):
+                self.assertEqual(self.mod.main(), 0)
+            txt = buf_txt.getvalue()
+            self.assertIn("Offline Local Stats (all time)", txt)
+            self.assertIn("gemini-4-neon", txt)
+            self.assertNotIn("$", txt)
+        finally:
+            conn1.close()
 
 
 if __name__ == "__main__":

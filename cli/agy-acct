@@ -21,33 +21,44 @@ from __future__ import annotations
 import argparse
 import base64
 import concurrent.futures
+import contextlib
 import datetime as dt
+import errno
 import fcntl
 import hashlib
 import json
 import math
 import os
 import platform
+import plistlib
 import re
 import secrets
 import shlex
 import shutil
 import signal
 import socket
+import sqlite3
+import stat
+import statistics
 import subprocess
 import sys
 import tempfile
 import threading
 import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 from xml.sax.saxutils import escape as xml_escape
 
-__version__ = "0.2.3"
+__version__ = "0.3.0"
 
 ACCOUNTS_DIR = Path.home() / ".gemini" / "antigravity-cli" / "accounts"
 META_FILE = ACCOUNTS_DIR / ".meta.json"
 SELF_HOST_FILE = ACCOUNTS_DIR / ".self_host"
+SWITCH_LOCK_FILE = ACCOUNTS_DIR / ".switch.lock"
 KC_LOCK_FILE = ACCOUNTS_DIR / ".kc.lock"
 KC_REQ_FILE = ACCOUNTS_DIR / ".kc_req.json"
 KC_RESP_FILE = ACCOUNTS_DIR / ".kc_resp.json"
@@ -55,15 +66,19 @@ KC_RESP_FILE = ACCOUNTS_DIR / ".kc_resp.json"
 ACTIVE_TOKEN_FILE = Path.home() / ".gemini" / "antigravity-cli" / "antigravity-oauth-token"
 APP2_TOKEN_FILE = Path.home() / ".gemini" / "jetski-standalone-oauth-token"
 APP2_DAEMON_DIR = Path.home() / ".gemini" / "antigravity" / "daemon"
+CONVERSATIONS_DIR = Path.home() / ".gemini" / "antigravity" / "conversations"
 APP2_STORAGE_FILE = Path.home() / "Library" / "Application Support" / "Antigravity" / "app_storage.json"
 
 DEFAULT_LAUNCHD_LABEL = "io.github.agy-acct.keychain"
 KEYCHAIN_SERVICE = "gemini"
 KEYCHAIN_ACCOUNT = "antigravity"
 KEYCHAIN_PREFIX = "go-keyring-base64:"
+APP2_APP_PATH = Path("/Applications/Antigravity.app")
+IDE_APP_PATH = Path("/Applications/Antigravity IDE.app")
 APP2_MAC_BIN = "/Applications/Antigravity.app/Contents/MacOS/Antigravity"
 APP2_MAC_LS_BIN = "/Applications/Antigravity.app/Contents/Resources/bin/language_server"
 
+VALID_TIERS = ("ultra", "pro", "free")
 ALIAS_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 HOST_TOKEN_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 LABEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
@@ -71,6 +86,10 @@ LABEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 
 class _NeedAquaError(RuntimeError):
     """Direct security(1) requires interactive Aqua GUI session (rc=36)."""
+
+
+class LockContentionError(RuntimeError):
+    """Raised when another agy-acct process holds .switch.lock."""
 
 
 def is_macos() -> bool:
@@ -260,14 +279,82 @@ def ensure_accounts_dir() -> None:
     os.chmod(ACCOUNTS_DIR, 0o700)
 
 
+_SWITCH_LOCK_THREAD_LOCK = threading.RLock()
+_SWITCH_LOCK_DEPTH = 0
+_SWITCH_LOCK_FD: int | None = None
+
+
+@contextlib.contextmanager
+def acquire_switch_lock() -> Iterator[None]:
+    """Acquire non-blocking cross-process exclusive flock on ACCOUNTS_DIR/.switch.lock.
+
+    Re-entrant within the same thread and serialized across threads of the same process.
+    Never unlinks .switch.lock so concurrent processes always contend on the same inode.
+    """
+    global _SWITCH_LOCK_DEPTH, _SWITCH_LOCK_FD
+    with _SWITCH_LOCK_THREAD_LOCK:
+        if _SWITCH_LOCK_DEPTH > 0 and _SWITCH_LOCK_FD is not None:
+            _SWITCH_LOCK_DEPTH += 1
+            try:
+                yield
+            finally:
+                _SWITCH_LOCK_DEPTH -= 1
+            return
+
+        ensure_accounts_dir()
+        if SWITCH_LOCK_FILE.is_symlink():
+            raise RuntimeError(f"Refusing symlink lock file: {SWITCH_LOCK_FILE}")
+        flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+        try:
+            fd = os.open(SWITCH_LOCK_FILE, flags, 0o600)
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                raise RuntimeError(f"Refusing symlink lock file: {SWITCH_LOCK_FILE}") from exc
+            raise
+        fd_closed = False
+        try:
+            os.fchmod(fd, 0o600)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError as exc:
+                if exc.errno in (errno.EAGAIN, errno.EACCES, errno.EWOULDBLOCK):
+                    raise LockContentionError(
+                        f"Another agy-acct operation holds {SWITCH_LOCK_FILE}; retry shortly."
+                    ) from exc
+                raise
+            _SWITCH_LOCK_FD = fd
+            _SWITCH_LOCK_DEPTH = 1
+            try:
+                yield
+            finally:
+                _SWITCH_LOCK_DEPTH = 0
+                _SWITCH_LOCK_FD = None
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+                finally:
+                    fd_closed = True
+                    os.close(fd)
+        except Exception:
+            if not fd_closed:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            raise
+
+
 def write_secret_text(path: Path, text: str) -> None:
-    """Atomically write sensitive text file with 0600 permissions."""
+    """Atomically write sensitive text file with 0600 permissions, refusing symlink targets."""
+    if path.is_symlink():
+        raise RuntimeError(f"Refusing to write to symlink target: {path}")
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(prefix=".tmp-", dir=str(path.parent))
     try:
         os.fchmod(fd, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             fh.write(text)
+        if path.is_symlink():
+            raise RuntimeError(f"Refusing to replace symlink target: {path}")
         os.replace(tmp_name, path)
         os.chmod(path, 0o600)
     except Exception:
@@ -564,14 +651,92 @@ def read_active_credential() -> dict[str, Any] | None:
     return _with_inferred_email(raw)
 
 
+def _parse_semver_tuple(raw: str | None) -> tuple[int, int, int] | None:
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    m = re.match(r"^\s*v?(\d+)(?:\.(\d+))?(?:\.(\d+))?", raw.strip())
+    if not m:
+        return None
+    return (int(m.group(1)), int(m.group(2) or 0), int(m.group(3) or 0))
+
+
+def read_macos_ide_info(app_path: Path | None = None) -> dict[str, Any]:
+    """Detect Antigravity IDE.app bundle, version (>= 2.6.0 shares login), executable, and LS binaries."""
+    bundle = app_path if app_path is not None else IDE_APP_PATH
+    info: dict[str, Any] = {
+        "installed": False,
+        "ide_version": None,
+        "shares_login": False,
+        "executable": None,
+        "language_servers": [],
+    }
+    if not bundle.is_dir():
+        return info
+    info["installed"] = True
+
+    plist_path = bundle / "Contents" / "Info.plist"
+    plist_ver: str | None = None
+    if plist_path.is_file():
+        try:
+            with plist_path.open("rb") as fh:
+                plist_data = plistlib.load(fh)
+            exe_name = plist_data.get("CFBundleExecutable")
+            if isinstance(exe_name, str) and exe_name.strip():
+                exe_path = bundle / "Contents" / "MacOS" / exe_name.strip()
+                info["executable"] = str(exe_path)
+            short_ver = plist_data.get("CFBundleShortVersionString")
+            if isinstance(short_ver, str) and short_ver.strip():
+                plist_ver = short_ver.strip()
+        except Exception:
+            pass
+
+    product_path = bundle / "Contents" / "Resources" / "app" / "product.json"
+    ide_ver: str | None = None
+    if product_path.is_file():
+        try:
+            prod = json.loads(product_path.read_text(encoding="utf-8"))
+            if isinstance(prod, dict):
+                raw_iv = prod.get("ideVersion")
+                if isinstance(raw_iv, str) and raw_iv.strip():
+                    ide_ver = raw_iv.strip()
+        except Exception:
+            pass
+    ide_ver = ide_ver or plist_ver
+    info["ide_version"] = ide_ver
+    parsed_ver = _parse_semver_tuple(ide_ver)
+    info["shares_login"] = bool(parsed_ver is not None and parsed_ver >= (2, 6, 0))
+
+    ls_bins: list[str] = []
+    direct_ls = bundle / "Contents" / "Resources" / "bin" / "language_server"
+    if direct_ls.is_file():
+        ls_bins.append(str(direct_ls))
+    ext_dir = bundle / "Contents" / "Resources" / "app" / "extensions"
+    if ext_dir.is_dir():
+        for pattern in ("*/bin/language_server*", "*/*/bin/language_server*"):
+            for cand in sorted(ext_dir.glob(pattern)):
+                if cand.is_file() and os.access(cand, os.X_OK):
+                    s = str(cand)
+                    if s not in ls_bins:
+                        ls_bins.append(s)
+    info["language_servers"] = ls_bins
+    return info
+
+
 def _trusted_agy_binaries() -> list[str]:
     candidates = [
         "/usr/bin/security",
         APP2_MAC_BIN,
         APP2_MAC_LS_BIN,
+    ]
+    ide_info = read_macos_ide_info()
+    if ide_info.get("executable"):
+        candidates.append(str(ide_info["executable"]))
+    for ls_bin in ide_info.get("language_servers") or []:
+        candidates.append(str(ls_bin))
+    candidates.extend([
         str(Path.home() / ".local" / "bin" / "agy"),
         str(Path.home() / ".gemini" / "bin" / "agy"),
-    ]
+    ])
     seen: list[str] = []
     for item in candidates:
         if item not in seen and os.path.exists(item):
@@ -579,7 +744,7 @@ def _trusted_agy_binaries() -> list[str]:
     return seen
 
 
-def _write_keychain_direct(payload: dict[str, Any]) -> None:
+def _write_keychain_direct(payload: dict[str, Any], *, harden_acl: bool = False) -> None:
     compact = json.dumps(payload, separators=(",", ":"))
     encoded = KEYCHAIN_PREFIX + base64.b64encode(compact.encode("utf-8")).decode("ascii")
 
@@ -592,9 +757,11 @@ def _write_keychain_direct(payload: dict[str, Any]) -> None:
         raise _NeedAquaError(exists_proc.stderr.strip())
 
     # Feed via stdin (`security -i`) so secret never appears in process args.
-    if exists_proc.returncode == 0:
+    if exists_proc.returncode == 0 and not harden_acl:
         cmd = f'add-generic-password -U -s "{KEYCHAIN_SERVICE}" -a "{KEYCHAIN_ACCOUNT}" -w "{encoded}"\n'
     else:
+        if exists_proc.returncode == 0 and harden_acl:
+            _delete_keychain_direct()
         trust_flags = " ".join(f'-T "{p}"' for p in _trusted_agy_binaries())
         cmd = f'add-generic-password -s "{KEYCHAIN_SERVICE}" -a "{KEYCHAIN_ACCOUNT}" {trust_flags} -w "{encoded}"\n'
 
@@ -605,21 +772,30 @@ def _write_keychain_direct(payload: dict[str, Any]) -> None:
         raise RuntimeError(f"Failed writing macOS Keychain: {proc.stderr.strip() or f'rc={proc.returncode}'}")
 
 
-def write_keychain_credential(payload: dict[str, Any]) -> None:
+def write_keychain_credential(payload: dict[str, Any], *, harden_acl: bool = False) -> None:
     in_aqua = os.environ.get("AGY_ACCT_IN_AQUA") == "1"
     if not in_aqua and _is_ssh_session():
-        resp = _kc_via_aqua({"op": "write", "payload": payload})
+        req: dict[str, Any] = {"op": "write", "payload": payload}
+        if harden_acl:
+            req["harden_acl"] = True
+        resp = _kc_via_aqua(req)
         if not resp.get("ok"):
             raise RuntimeError(str(resp.get("err") or "Failed writing Keychain via Aqua"))
         return
     try:
-        _write_keychain_direct(payload)
+        if harden_acl:
+            _write_keychain_direct(payload, harden_acl=True)
+        else:
+            _write_keychain_direct(payload)
     except _NeedAquaError:
         if in_aqua:
             raise
-        resp = _kc_via_aqua({"op": "write", "payload": payload})
+        req_fb: dict[str, Any] = {"op": "write", "payload": payload}
+        if harden_acl:
+            req_fb["harden_acl"] = True
+        resp = _kc_via_aqua(req_fb)
         if not resp.get("ok"):
-            raise RuntimeError(str(resp.get("err") or "Failed writing Keychain via Aqua"))
+            raise RuntimeError(str(resp.get("err") or "Failed writing Keychain via Aqua")) from None
 
 
 def _delete_keychain_direct() -> None:
@@ -651,7 +827,7 @@ def delete_keychain_credential() -> None:
             raise
         resp = _kc_via_aqua({"op": "delete"})
         if not resp.get("ok"):
-            raise RuntimeError(str(resp.get("err") or "Failed deleting Keychain via Aqua"))
+            raise RuntimeError(str(resp.get("err") or "Failed deleting Keychain via Aqua")) from None
 
 
 def _cmd_internal_kc_apply(_args: argparse.Namespace) -> int:
@@ -667,7 +843,10 @@ def _cmd_internal_kc_apply(_args: argparse.Namespace) -> int:
             ok = rc in (0, 44)
             resp = {"nonce": nonce, "ok": ok, "found": rc == 0, "raw": raw, "rc": rc, "err": err}
         elif op == "write":
-            _write_keychain_direct(req["payload"])
+            if bool(req.get("harden_acl", False)):
+                _write_keychain_direct(req["payload"], harden_acl=True)
+            else:
+                _write_keychain_direct(req["payload"])
             resp = {"nonce": nonce, "ok": True}
         elif op == "delete":
             _delete_keychain_direct()
@@ -747,7 +926,8 @@ def _process_uses_antigravity_app() -> bool:
         return False
     for pid in _ancestor_pids():
         proc = subprocess.run(["ps", "-o", "args=", "-p", str(pid)], text=True, capture_output=True)
-        if "/Applications/Antigravity.app/" in (proc.stdout or ""):
+        out = proc.stdout or ""
+        if "/Applications/Antigravity.app/" in out or "/Applications/Antigravity IDE.app/" in out:
             return True
     return False
 
@@ -773,6 +953,427 @@ def find_macos_antigravity_pids() -> list[int]:
     return pids
 
 
+def find_macos_ide_pids(app_path: Path | None = None) -> list[int]:
+    """Find main running Antigravity IDE.app processes (excluding helper sub-processes)."""
+    if not is_macos():
+        return []
+    info = read_macos_ide_info(app_path)
+    exe = info.get("executable")
+    if not exe:
+        return []
+    proc = subprocess.run(["ps", "-eo", "pid=,args="], text=True, capture_output=True)
+    if proc.returncode != 0:
+        return []
+    pids: list[int] = []
+    for line in proc.stdout.splitlines():
+        parts = line.strip().split(None, 1)
+        if len(parts) != 2:
+            continue
+        try:
+            pid = int(parts[0])
+        except ValueError:
+            continue
+        cmd = parts[1].strip()
+        if (cmd == exe or cmd.startswith(f"{exe} ")) and " --type=" not in cmd:
+            pids.append(pid)
+    return pids
+
+
+def _get_process_cwd(pid: int) -> str | None:
+    if not is_macos():
+        try:
+            return os.readlink(f"/proc/{pid}/cwd")
+        except OSError:
+            return None
+    try:
+        proc = subprocess.run(["lsof", "-a", "-p", str(pid), "-d", "cwd", "-Fn"], text=True, capture_output=True, timeout=2)
+        if proc.returncode == 0:
+            for line in proc.stdout.splitlines():
+                if line.startswith("n") and len(line) > 1:
+                    return line[1:]
+    except Exception:
+        pass
+    return None
+
+
+def _is_agy_binary_path(exe: str) -> bool:
+    norm = os.path.expanduser(exe.strip())
+    home_local = str(Path.home() / ".local" / "bin" / "agy")
+    home_gemini = str(Path.home() / ".gemini" / "bin" / "agy")
+    if norm in (home_local, home_gemini):
+        return True
+    if norm.endswith("/.local/bin/agy") or norm.endswith("/.gemini/bin/agy"):
+        return True
+    return False
+
+
+def _has_antigravity_hub_args(argv: list[str]) -> bool:
+    if "--hub" not in argv:
+        return False
+    if "--app_data_dir=antigravity" in argv:
+        return True
+    for idx in range(len(argv) - 1):
+        if argv[idx] == "--app_data_dir" and argv[idx + 1] == "antigravity":
+            return True
+    return False
+
+
+def find_standalone_agy_hubs() -> list[dict[str, Any]]:
+    """Find running `agy --hub --app_data_dir=antigravity` processes, distinguishing PPID 1 standalone hubs."""
+    proc = subprocess.run(["ps", "-eo", "pid=,ppid=,args="], text=True, capture_output=True)
+    if proc.returncode != 0:
+        return []
+    hubs: list[dict[str, Any]] = []
+    for line in proc.stdout.splitlines():
+        parts = line.strip().split(None, 2)
+        if len(parts) != 3:
+            continue
+        try:
+            pid = int(parts[0])
+            ppid = int(parts[1])
+        except ValueError:
+            continue
+        if pid <= 1 or pid == os.getpid():
+            continue
+        cmd = parts[2].strip()
+        try:
+            argv = shlex.split(cmd)
+        except ValueError:
+            argv = cmd.split()
+        if not argv or not _is_agy_binary_path(argv[0]):
+            continue
+        if not _has_antigravity_hub_args(argv[1:]):
+            continue
+        hubs.append({
+            "pid": pid,
+            "ppid": ppid,
+            "standalone": ppid == 1,
+            "argv": argv,
+            "cwd": _get_process_cwd(pid) or str(Path.home()),
+        })
+    return hubs
+
+
+def _pid_is_alive(pid: int) -> bool:
+    if pid <= 1:
+        return False
+    if not is_macos():
+        return _pid_alive_not_zombie(pid)
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
+def _stop_standalone_agy_hubs(hubs: list[dict[str, Any]], timeout: float = 5.0) -> tuple[list[dict[str, Any]], list[int]]:
+    """Gracefully stop standalone PPID=1 `agy --hub` processes, returning (stopped_specs, still_alive_pids)."""
+    ancestors = _ancestor_pids()
+    targets = [h for h in hubs if h.get("standalone") and int(h["pid"]) not in ancestors]
+    if not targets:
+        return [], []
+    sent: list[dict[str, Any]] = []
+    for h in targets:
+        pid = int(h["pid"])
+        try:
+            os.kill(pid, signal.SIGTERM)
+            sent.append(h)
+        except ProcessLookupError:
+            pass
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        still = [int(h["pid"]) for h in sent if _pid_is_alive(int(h["pid"]))]
+        if not still:
+            return sent, []
+        time.sleep(0.15)
+    still = [int(h["pid"]) for h in sent if _pid_is_alive(int(h["pid"]))]
+    stopped = [h for h in sent if int(h["pid"]) not in still]
+    return stopped, still
+
+
+def _restart_standalone_agy_hubs(hubs: list[dict[str, Any]]) -> list[int]:
+    """Restart previously stopped standalone `agy --hub` processes with their original argv/cwd."""
+    restarted_pids: list[int] = []
+    for h in hubs:
+        argv = h.get("argv")
+        if not isinstance(argv, list) or not argv:
+            continue
+        cwd = str(h.get("cwd") or Path.home())
+        if not os.path.isdir(cwd):
+            cwd = str(Path.home())
+        try:
+            proc = subprocess.Popen(
+                argv,
+                cwd=cwd,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+            restarted_pids.append(proc.pid)
+        except OSError:
+            pass
+    return restarted_pids
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str) -> Any:
+        raise urllib.error.HTTPError(req.full_url, code, f"Redirects disabled ({msg})", headers, fp)
+
+
+def _process_uid_and_args(pid: int) -> tuple[int | None, str | None]:
+    if pid <= 1:
+        return None, None
+    if not is_macos():
+        proc_dir = Path(f"/proc/{pid}")
+        try:
+            uid = proc_dir.stat().st_uid
+            raw = (proc_dir / "cmdline").read_bytes()
+            args = " ".join(a.decode("utf-8", errors="replace") for a in raw.split(b"\x00") if a)
+            return uid, args
+        except OSError:
+            return None, None
+    proc = subprocess.run(["ps", "-o", "uid=,args=", "-p", str(pid)], text=True, capture_output=True)
+    if proc.returncode != 0:
+        return None, None
+    text = proc.stdout.strip()
+    if not text:
+        return None, None
+    parts = text.split(None, 1)
+    if len(parts) < 2:
+        return None, None
+    try:
+        return int(parts[0]), parts[1].strip()
+    except ValueError:
+        return None, None
+
+
+def _validate_hub_process(pid: int) -> bool:
+    """Confirm hub PID is alive, owned by current UID, and matches Antigravity/agy/language_server."""
+    if not _pid_is_alive(pid):
+        return False
+    uid, cmd = _process_uid_and_args(pid)
+    if uid is None or uid != os.getuid() or not cmd:
+        return False
+    try:
+        exe = shlex.split(cmd)[0]
+    except ValueError:
+        exe = cmd.split()[0]
+    base = os.path.basename(exe).lower()
+    low_cmd = cmd.lower()
+    if base in ("language_server", "agy", "antigravity"):
+        return True
+    if "antigravity.app/" in low_cmd or "antigravity ide.app/" in low_cmd:
+        return True
+    if _is_agy_binary_path(exe):
+        return True
+    return False
+
+
+def _hub_connect_rpc(port: int, csrf_token: str, method: str, timeout: float = 1.5) -> dict[str, Any]:
+    """Call local loopback Connect RPC without proxies or redirects; never logs csrf_token."""
+    if not (1 <= int(port) <= 65535):
+        raise ValueError(f"Invalid loopback port: {port}")
+    url = f"http://127.0.0.1:{int(port)}/exa.language_server_pb.LanguageServerService/{method}"
+    req = urllib.request.Request(
+        url,
+        data=b"{}",
+        headers={
+            "Content-Type": "application/json",
+            "Connect-Protocol-Version": "1",
+            "x-codeium-csrf-token": csrf_token,
+        },
+        method="POST",
+    )
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirectHandler())
+    try:
+        with opener.open(req, timeout=timeout) as resp:
+            raw = resp.read().decode("utf-8", errors="replace")
+    except urllib.error.HTTPError as exc:
+        exc.close()
+        raise
+    parsed = json.loads(raw) if raw.strip() else {}
+    if not isinstance(parsed, dict):
+        raise ValueError("Unexpected non-object RPC response")
+    return parsed
+
+
+def _normalize_hub_tier(tier_id: str | None, tier_name: str | None, plan_name: str | None) -> str | None:
+    combined = " ".join(s for s in (tier_id, tier_name, plan_name) if isinstance(s, str) and s.strip()).lower()
+    if not combined:
+        return None
+    if "ultra" in combined:
+        return "ultra"
+    if "free" in combined:
+        return "free"
+    if "pro" in combined:
+        return "pro"
+    return None
+
+
+def _count_running_trajectories(payload: dict[str, Any]) -> int:
+    summaries = payload.get("trajectorySummaries")
+    if isinstance(summaries, dict):
+        return sum(
+            1
+            for item in summaries.values()
+            if isinstance(item, dict) and item.get("status") == "CASCADE_RUN_STATUS_RUNNING"
+        )
+    if isinstance(summaries, list):
+        return sum(
+            1
+            for item in summaries
+            if isinstance(item, dict) and item.get("status") == "CASCADE_RUN_STATUS_RUNNING"
+        )
+    return 0
+
+
+def probe_live_hub(timeout: float = 1.5) -> dict[str, Any]:
+    """Discover live verified daemon/hub_*.json files and query loopback Connect RPC.
+
+    Fail-closed: if any verified live hub exists whose trajectory RPC is unreachable,
+    `client_busy` is True and `rpc_unreachable` is True so switches will not kill active work.
+    """
+    result: dict[str, Any] = {
+        "hub_pids": [],
+        "live_hub_email": None,
+        "live_hub_tier": None,
+        "live_hub_tier_name": None,
+        "active_trajectories": 0,
+        "client_busy": False,
+        "rpc_unreachable": False,
+        "live_hub_count": 0,
+    }
+    if not APP2_DAEMON_DIR.is_dir():
+        return result
+
+    uid = os.getuid()
+    candidates: list[tuple[float, Path]] = []
+    for path in APP2_DAEMON_DIR.glob("hub_*.json"):
+        try:
+            if path.is_symlink():
+                continue
+            st = path.lstat()
+            if not stat.S_ISREG(st.st_mode):
+                continue
+            if st.st_uid != uid:
+                continue
+            if (stat.S_IMODE(st.st_mode) & 0o077) != 0:
+                continue
+            candidates.append((st.st_mtime, path))
+        except OSError:
+            continue
+
+    # Prefer newest live hub metadata first
+    candidates.sort(key=lambda item: item[0], reverse=True)
+    seen_pids: set[int] = set()
+    hub_pids: list[int] = []
+    total_running = 0
+    any_unreachable = False
+
+    for _mtime, path in candidates:
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        if not isinstance(raw, dict):
+            continue
+        try:
+            pid = int(raw.get("pid") or 0)
+            port = int(raw.get("httpPort") or 0)
+        except (TypeError, ValueError):
+            continue
+        csrf = raw.get("csrfToken")
+        if pid <= 1 or port <= 0 or port > 65535 or not isinstance(csrf, str) or not csrf.strip():
+            continue
+        if pid in seen_pids:
+            continue
+        if not _validate_hub_process(pid):
+            continue
+
+        seen_pids.add(pid)
+        hub_pids.append(pid)
+
+        # Query GetUserStatus
+        try:
+            us_resp = _hub_connect_rpc(port, csrf, "GetUserStatus", timeout=timeout)
+            user_status = us_resp.get("userStatus") if isinstance(us_resp.get("userStatus"), dict) else us_resp
+            if isinstance(user_status, dict):
+                email = user_status.get("email")
+                if result["live_hub_email"] is None and isinstance(email, str) and email.strip():
+                    result["live_hub_email"] = email.strip()
+                user_tier = user_status.get("userTier") if isinstance(user_status.get("userTier"), dict) else {}
+                tier_id = user_tier.get("id") if isinstance(user_tier.get("id"), str) else None
+                tier_name = user_tier.get("name") if isinstance(user_tier.get("name"), str) else None
+                plan_status = user_status.get("planStatus") if isinstance(user_status.get("planStatus"), dict) else {}
+                plan_info = plan_status.get("planInfo") if isinstance(plan_status.get("planInfo"), dict) else {}
+                plan_name = plan_info.get("planName") if isinstance(plan_info.get("planName"), str) else None
+                norm_tier = _normalize_hub_tier(tier_id, tier_name, plan_name)
+                if result["live_hub_tier"] is None and norm_tier:
+                    result["live_hub_tier"] = norm_tier
+                if result["live_hub_tier_name"] is None:
+                    best_name = (tier_name or plan_name or "").strip()
+                    if best_name:
+                        result["live_hub_tier_name"] = best_name
+        except Exception:
+            any_unreachable = True
+
+        # Query GetAllCascadeTrajectories (fail-closed if unreachable)
+        try:
+            traj_resp = _hub_connect_rpc(port, csrf, "GetAllCascadeTrajectories", timeout=timeout)
+            total_running += _count_running_trajectories(traj_resp)
+        except Exception:
+            any_unreachable = True
+
+    result["hub_pids"] = sorted(hub_pids)
+    result["live_hub_count"] = len(hub_pids)
+    result["active_trajectories"] = total_running
+    result["rpc_unreachable"] = any_unreachable
+    result["client_busy"] = bool(total_running > 0 or (len(hub_pids) > 0 and any_unreachable))
+    return result
+
+
+def _sync_hub_tier_to_meta(
+    hub_info: dict[str, Any],
+    saved_rows: list[tuple[str, dict[str, Any], dict[str, Any]]] | None = None,
+) -> None:
+    """Cache live Hub observed tier into .meta.json for matching email (only writes when changed)."""
+    hub_email = hub_info.get("live_hub_email")
+    hub_tier = hub_info.get("live_hub_tier")
+    hub_tier_name = hub_info.get("live_hub_tier_name")
+    if not isinstance(hub_email, str) or not hub_email.strip() or hub_tier not in VALID_TIERS:
+        return
+    rows = saved_rows if saved_rows is not None else list_saved_accounts()
+    target_email = hub_email.strip().lower()
+    matching_aliases = [
+        alias
+        for alias, obj, _ in rows
+        if str(obj.get("id_token_email") or "").strip().lower() == target_email
+    ]
+    if not matching_aliases:
+        return
+    try:
+        with acquire_switch_lock():
+            meta = load_meta()
+            changed = False
+            for alias in matching_aliases:
+                entry = dict(meta.get(alias) or {})
+                new_name = str(hub_tier_name).strip() if isinstance(hub_tier_name, str) and hub_tier_name.strip() else _tier_label(hub_tier)
+                if entry.get("hub_tier") != hub_tier or entry.get("hub_tier_name") != new_name:
+                    entry["hub_tier"] = hub_tier
+                    entry["hub_tier_name"] = new_name
+                    meta[alias] = entry
+                    changed = True
+            if changed:
+                save_meta(meta)
+    except LockContentionError:
+        pass
+    except Exception:
+        pass
+
+
 def read_macos_app2_last_user() -> str | None:
     if not is_macos() or not APP2_STORAGE_FILE.exists():
         return None
@@ -784,20 +1385,109 @@ def read_macos_app2_last_user() -> str | None:
         return None
 
 
-def restart_macos_antigravity_app(timeout: float = 8.0) -> str:
-    """Quit and reopen Antigravity.app cleanly (skipped when inside an AI agent session)."""
-    if _process_uses_antigravity_app():
-        return "skipped-active-agent"
-    pids = find_macos_antigravity_pids()
-    if not pids:
-        return "not-running"
-    subprocess.run(["osascript", "-e", 'tell application "Antigravity" to quit'], text=True, capture_output=True)
+def _quit_macos_app_bundle(app_name: str, pid_finder: Any, timeout: float = 8.0) -> str:
+    """Ask a macOS app to quit via AppleScript, verify exit code and PID termination."""
+    proc = subprocess.run(
+        ["osascript", "-e", f'tell application "{app_name}" to quit'],
+        text=True,
+        capture_output=True,
+    )
+    if proc.returncode != 0:
+        return "quit-failed"
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
-        if not find_macos_antigravity_pids():
-            break
+        if not pid_finder():
+            return "quit-ok"
         time.sleep(0.25)
-    subprocess.run(["open", "-a", "/Applications/Antigravity.app"], check=True, text=True, capture_output=True)
+    if not pid_finder():
+        return "quit-ok"
+    return "quit-timeout"
+
+
+def _stop_macos_clients(
+    timeout: float = 8.0,
+    *,
+    hub_info: dict[str, Any] | None = None,
+) -> tuple[str, dict[str, Any]]:
+    """Safety-checked stop of Antigravity.app, shared Antigravity IDE.app, and standalone agy --hub.
+
+    Returns (status, stopped_state) where status is one of:
+    'stopped', 'not-running', 'skipped-active-agent', 'skipped-busy-hub', 'quit-failed', 'quit-timeout'.
+    """
+    state: dict[str, Any] = {
+        "reopen_app2": False,
+        "reopen_ide": False,
+        "standalone_hubs": [],
+    }
+    if _process_uses_antigravity_app():
+        return "skipped-active-agent", state
+
+    hinfo = hub_info if hub_info is not None else probe_live_hub()
+    if hinfo.get("client_busy") or (hinfo.get("live_hub_count", 0) > 0 and hinfo.get("rpc_unreachable")):
+        return "skipped-busy-hub", state
+
+    app2_pids = find_macos_antigravity_pids()
+    ide_info = read_macos_ide_info()
+    ide_pids = find_macos_ide_pids() if ide_info.get("shares_login") else []
+    ancestors = _ancestor_pids()
+    standalone_hubs = [h for h in find_standalone_agy_hubs() if h.get("standalone") and int(h["pid"]) not in ancestors]
+
+    if not app2_pids and not ide_pids and not standalone_hubs:
+        return "not-running", state
+
+    if app2_pids:
+        qres = _quit_macos_app_bundle("Antigravity", find_macos_antigravity_pids, timeout=timeout)
+        if qres != "quit-ok":
+            return qres, state
+        state["reopen_app2"] = True
+
+    if ide_pids:
+        qres = _quit_macos_app_bundle("Antigravity IDE", find_macos_ide_pids, timeout=timeout)
+        if qres != "quit-ok":
+            return qres, state
+        state["reopen_ide"] = True
+
+    if standalone_hubs:
+        stopped_hubs, still_hubs = _stop_standalone_agy_hubs(standalone_hubs, timeout=min(timeout, 5.0))
+        state["standalone_hubs"] = stopped_hubs
+        if still_hubs:
+            return "quit-timeout", state
+
+    return "stopped", state
+
+
+def _reopen_macos_clients(state: dict[str, Any], *, best_effort: bool = False) -> None:
+    """Reopen standalone hubs and previously stopped App/IDE bundles."""
+    first_err: Exception | None = None
+    if state.get("standalone_hubs"):
+        _restart_standalone_agy_hubs(state["standalone_hubs"])
+    if state.get("reopen_app2"):
+        try:
+            subprocess.run(["open", "-a", str(APP2_APP_PATH)], check=True, text=True, capture_output=True)
+        except Exception as exc:
+            if not best_effort and first_err is None:
+                first_err = exc
+    if state.get("reopen_ide"):
+        try:
+            subprocess.run(["open", "-a", str(IDE_APP_PATH)], check=True, text=True, capture_output=True)
+        except Exception as exc:
+            if not best_effort and first_err is None:
+                first_err = exc
+    if first_err is not None:
+        raise first_err
+
+
+def restart_macos_antigravity_app(timeout: float = 8.0) -> str:
+    """Quit and reopen Antigravity.app (and shared IDE/standalone hub) cleanly with busy/exit verification."""
+    status, state = _stop_macos_clients(timeout=timeout)
+    if status != "stopped":
+        if state.get("reopen_app2") or state.get("reopen_ide") or state.get("standalone_hubs"):
+            try:
+                _reopen_macos_clients(state)
+            except Exception:
+                pass
+        return status
+    _reopen_macos_clients(state)
     return "restarted"
 
 
@@ -993,11 +1683,67 @@ def _format_updated_at(meta_entry: dict[str, Any], path: Path | None = None) -> 
     return "-"
 
 
+def _tier_label(tier: str) -> str:
+    return {"ultra": "Ultra", "pro": "Pro", "free": "Free"}.get(tier, "")
+
+
+def infer_account_tier(
+    meta_entry: dict[str, Any] | None,
+    quota_entry: dict[str, Any] | None = None,
+) -> tuple[str, str, str]:
+    """Infer account tier as (tier, tier_label, tier_source).
+
+    Precedence:
+      1. Manual override in .meta.json (`tier_override` in ultra/pro/free) -> 'manual'
+      2. Live Hub observed tier cached in .meta.json (`hub_tier`) -> 'hub'
+      3. Structural inference from usable quota groups -> 'inferred'
+      4. Unknown -> ('unknown', '', 'none')
+    """
+    m = meta_entry if isinstance(meta_entry, dict) else {}
+    raw_override = str(m.get("tier_override") or "").strip().lower()
+    if raw_override in VALID_TIERS:
+        return raw_override, _tier_label(raw_override), "manual"
+
+    raw_hub = str(m.get("hub_tier") or "").strip().lower()
+    if raw_hub in VALID_TIERS:
+        return raw_hub, _tier_label(raw_hub), "hub"
+
+    if isinstance(quota_entry, dict) and (quota_entry.get("ok") or quota_entry.get("stale")):
+        groups = quota_entry.get("groups") or []
+        has_5h = False
+        has_3p = False
+        has_gem_weekly = False
+        for g in groups:
+            if not isinstance(g, dict):
+                continue
+            gname = str(g.get("name", ""))
+            gname_low = gname.lower()
+            buckets = g.get("buckets") or []
+            for b in buckets:
+                if not isinstance(b, dict) or b.get("disabled"):
+                    continue
+                win = str(b.get("window", "")).strip().lower()
+                pool = _bucket_pool(b, gname)
+                if win == "5h":
+                    has_5h = True
+                if pool == "claude-gpt" or "claude" in gname_low or "3p" in gname_low:
+                    has_3p = True
+                if pool == "gemini-shared" and win == "weekly":
+                    has_gem_weekly = True
+        if has_5h or has_3p:
+            return "pro", "Pro", "inferred"
+        if has_gem_weekly:
+            return "free", "Free", "inferred"
+
+    return "unknown", "", "none"
+
+
 def cmd_list(args: argparse.Namespace) -> int:
     rows = list_saved_accounts()
     active = read_active_credential()
     active_email = str((active or {}).get("id_token_email", "")).lower()
     active_hash = token_hash(active)
+    cached_quota = _load_quota_cache().get("accounts", {})
 
     items: list[dict[str, Any]] = []
     for alias, obj, m in rows:
@@ -1008,6 +1754,10 @@ def cmd_list(args: argparse.Namespace) -> int:
         updated_disp = _format_updated_at(m, src_path)
         same_email = bool(active_email) and email.lower() == active_email
         exact = same_email and (rhash == active_hash)
+        q_entry = cached_quota.get(alias) if isinstance(cached_quota.get(alias), dict) else None
+        tier, tier_label, tier_source = infer_account_tier(m, q_entry)
+        note = str(m.get("note") or "") if isinstance(m, dict) else ""
+        disabled = bool(m.get("disabled", False)) if isinstance(m, dict) else False
         items.append({
             "alias": alias,
             "email": email,
@@ -1016,6 +1766,11 @@ def cmd_list(args: argparse.Namespace) -> int:
             "rt_hash": rhash,
             "active": same_email,
             "active_exact": exact,
+            "note": note,
+            "disabled": disabled,
+            "tier": tier,
+            "tier_label": tier_label,
+            "tier_source": tier_source,
         })
 
     if getattr(args, "json", False):
@@ -1029,7 +1784,15 @@ def cmd_list(args: argparse.Namespace) -> int:
     print(f"{'':2s} {'ALIAS':20s} {'EMAIL':30s} {'UPDATED':16s} {'RT_HASH'}")
     for item in items:
         mark = "*" if item["active_exact"] else ("~" if item["active"] else " ")
-        print(f"{mark:2s} {item['alias']:20s} {item['email']:30s} {item['updated_display']:16s} {item['rt_hash']}")
+        tags: list[str] = []
+        if item["tier_label"]:
+            tags.append(item["tier_label"])
+        if item["disabled"]:
+            tags.append("PAUSED")
+        extra = f"  [{' '.join(tags)}]" if tags else ""
+        if item["note"]:
+            extra += f"  # {item['note']}"
+        print(f"{mark:2s} {item['alias']:20s} {item['email']:30s} {item['updated_display']:16s} {item['rt_hash']}{extra}")
     return 0
 
 
@@ -1085,17 +1848,51 @@ def collect_status_data() -> dict[str, Any]:
 
     ui_last: str | None = None
     app_pids: list[int] = []
+    ide_pids: list[int] = []
+    ide_version: str | None = None
+    hub_info = probe_live_hub()
+    _sync_hub_tier_to_meta(hub_info, saved_rows=saved_rows)
+    standalone_hub_pids = [int(h["pid"]) for h in find_standalone_agy_hubs()] if is_macos() else []
+    hub_pids = sorted(set(hub_info.get("hub_pids") or []) | set(standalone_hub_pids))
+    live_hub_email = hub_info.get("live_hub_email")
+    live_hub_tier = hub_info.get("live_hub_tier")
+    live_hub_tier_name = hub_info.get("live_hub_tier_name")
+    active_trajectories = int(hub_info.get("active_trajectories") or 0)
+    client_busy = bool(hub_info.get("client_busy", False))
+    identity_confirmed = bool(
+        live_hub_email
+        and active_email
+        and str(live_hub_email).strip().lower() == str(active_email).strip().lower()
+    )
+
     if is_macos():
         _compare_token_pair("macOS Keychain", kc, "antigravity-oauth-token", tf, warnings, notes)
         _compare_token_pair("macOS Keychain", kc, "jetski-standalone-oauth-token", app2_tf, warnings, notes)
         ui_last = read_macos_app2_last_user()
         app_pids = find_macos_antigravity_pids()
-        if app_pids and ui_last and active_email and ui_last.lower() != str(active_email).lower():
+        ide_info = read_macos_ide_info()
+        ide_version = ide_info.get("ide_version")
+        ide_pids = find_macos_ide_pids() if ide_info.get("installed") else []
+        if live_hub_email and active_email and str(live_hub_email).lower() != str(active_email).lower():
+            notes.append(
+                f"Live Antigravity Hub is signed in as {live_hub_email}; "
+                f"reopen client to switch to {active_email}"
+            )
+        elif app_pids and ui_last and active_email and ui_last.lower() != str(active_email).lower():
             notes.append(
                 f"Antigravity.app is running as {ui_last} (PID: {','.join(map(str, app_pids))}); "
                 f"reopen with Cmd+Q to switch UI to {active_email}"
             )
+        if client_busy:
+            if active_trajectories > 0:
+                notes.append(f"Live Hub has {active_trajectories} active running trajectory(ies); auto-restart will be skipped.")
+            elif hub_info.get("rpc_unreachable"):
+                notes.append("Live Hub RPC is unreachable (fail-closed); auto-restart will be skipped.")
         app2_runtime = f"UI={ui_last or '-'}; running_pids={app_pids or 'none'}"
+        if ide_pids:
+            app2_runtime += f"; ide_pids={ide_pids}"
+        if hub_pids:
+            app2_runtime += f"; hub_pids={hub_pids}"
     else:
         _compare_token_pair("antigravity-oauth-token", tf, "jetski-standalone-oauth-token", app2_tf, warnings, notes)
         ls_list = find_linux_ssh_ls()
@@ -1148,6 +1945,15 @@ def collect_status_data() -> dict[str, Any]:
         "app2_runtime": app2_runtime,
         "app2_ui_email": ui_last,
         "app2_pids": app_pids,
+        "ide_pids": ide_pids,
+        "ide_version": ide_version,
+        "hub_pids": hub_pids,
+        "live_hub_email": live_hub_email,
+        "live_hub_tier": live_hub_tier,
+        "live_hub_tier_name": live_hub_tier_name,
+        "active_trajectories": active_trajectories,
+        "client_busy": client_busy,
+        "identity_confirmed": identity_confirmed,
         "saved_alias": saved_alias,
         "saved_rt_hash": saved_rt_hash,
         "can_update_saved": can_update_saved,
@@ -1165,6 +1971,11 @@ def _print_status_block(data: dict[str, Any]) -> None:
     print(f"CLI Token   : {data.get('cli_email') or '(none)'} (rt_hash={data.get('cli_hash')})")
     print(f"App2 Token  : {data.get('app2_email') or '(none)'} (rt_hash={data.get('app2_hash')})")
     print(f"App2 Runtime: {data.get('app2_runtime')}")
+    if data.get("live_hub_email") or data.get("hub_pids"):
+        tier_txt = data.get("live_hub_tier_name") or data.get("live_hub_tier") or "-"
+        conf = "confirmed" if data.get("identity_confirmed") else "unconfirmed"
+        busy = f"busy({data.get('active_trajectories', 0)})" if data.get("client_busy") else "idle"
+        print(f"Live Hub    : {data.get('live_hub_email') or '(unknown)'} (tier={tier_txt}, {conf}, {busy})")
     for note in data.get("notes") or []:
         print(f"NOTE        : {note}")
     for warn in data.get("warnings") or []:
@@ -1186,99 +1997,220 @@ def apply_local_switch(
     *,
     restart_app: bool = False,
     stop_ssh_ls: bool = True,
+    quiet: bool = False,
 ) -> dict[str, Any]:
-    """Switch credentials on the current host (CLI + Antigravity 2.0)."""
-    alias, obj, _ = resolve_account(account_query)
-    email = str(obj.get("id_token_email", ""))
-    host = self_host()
-    write_active_credential(obj)
-    print(f"[{host}] Switched active credential to {alias} ({email})")
+    """Switch credentials on the current host (CLI + Antigravity 2.0 + IDE/standalone hub).
 
-    extra_notes: list[str] = []
-    if is_macos():
-        if restart_app:
-            app_res = restart_macos_antigravity_app()
-            if app_res == "restarted":
-                print(f"[{host}] Restarted Antigravity.app for {email}")
-                extra_notes.append("app=restarted")
-            elif app_res == "skipped-active-agent":
-                print(f"[{host}] Notice: active Antigravity agent session detected; skipped app restart. Reopen manually with Cmd+Q.")
-                extra_notes.append("app=protected-skip")
+    On macOS with restart_app=True, follows safe stop -> write -> restart order under .switch.lock
+    and recovers stopped hubs/apps even if credential write fails.
+    """
+    def _emit(msg: str, *, err: bool = False) -> None:
+        if not quiet:
+            print(msg, file=sys.stderr if err else sys.stdout)
+
+    with acquire_switch_lock():
+        alias, obj, _ = resolve_account(account_query)
+        email = str(obj.get("id_token_email", ""))
+        host = self_host()
+        extra_notes: list[str] = []
+        credential_written = False
+        reopen_status = "not-requested"
+        ok = True
+        detail = email
+
+        if is_macos():
+            if restart_app:
+                stop_status, stopped_state = _stop_macos_clients()
+                if stop_status == "stopped":
+                    try:
+                        write_active_credential(obj)
+                        credential_written = True
+                    finally:
+                        _reopen_macos_clients(stopped_state, best_effort=not credential_written)
+                    reopen_status = "restarted"
+                    _emit(f"[{host}] Switched active credential to {alias} ({email})")
+                    _emit(f"[{host}] Restarted Antigravity clients for {email}")
+                    extra_notes.append("app=restarted")
+                elif stop_status == "not-running":
+                    write_active_credential(obj)
+                    credential_written = True
+                    reopen_status = "not-running"
+                    _emit(f"[{host}] Switched active credential to {alias} ({email})")
+                    _emit(f"[{host}] Antigravity.app is not running; next launch will use {email}")
+                    extra_notes.append("app=not-running")
+                elif stop_status in ("skipped-active-agent", "skipped-busy-hub"):
+                    write_active_credential(obj)
+                    credential_written = True
+                    reopen_status = stop_status
+                    _emit(f"[{host}] Switched active credential to {alias} ({email})")
+                    if stop_status == "skipped-active-agent":
+                        _emit(f"[{host}] Notice: active Antigravity agent session detected; skipped app restart. Reopen manually with Cmd+Q.")
+                        extra_notes.append("app=protected-skip")
+                    else:
+                        _emit(f"[{host}] Notice: live Hub has active trajectories or unreachable RPC; skipped app restart.")
+                        extra_notes.append("app=busy-hub-skip")
+                else:
+                    # quit-failed or quit-timeout: write credential BEFORE restoring partially stopped clients
+                    # so stopped apps reopen with the new credential, while never launching the failed app.
+                    has_partial = bool(
+                        stopped_state.get("reopen_app2")
+                        or stopped_state.get("reopen_ide")
+                        or stopped_state.get("standalone_hubs")
+                    )
+                    try:
+                        write_active_credential(obj)
+                        credential_written = True
+                    finally:
+                        if has_partial:
+                            _reopen_macos_clients(stopped_state, best_effort=True)
+                    reopen_status = stop_status
+                    ok = False
+                    _emit(f"[{host}] Switched active credential to {alias} ({email})")
+                    _emit(
+                        f"[{host}] Warning: failed to quit running Antigravity client ({stop_status}); reopen manually with Cmd+Q.",
+                        err=True,
+                    )
+                    extra_notes.append(f"app={stop_status}")
             else:
-                print(f"[{host}] Antigravity.app is not running; next launch will use {email}")
-                extra_notes.append("app=not-running")
+                write_active_credential(obj)
+                credential_written = True
+                reopen_status = "not-requested"
+                _emit(f"[{host}] Switched active credential to {alias} ({email})")
+                pids = find_macos_antigravity_pids()
+                ide_info = read_macos_ide_info()
+                ide_pids = find_macos_ide_pids() if ide_info.get("shares_login") else []
+                if pids or ide_pids:
+                    all_pids = pids + ide_pids
+                    _emit(f"[{host}] Hint: Antigravity client is running (PID: {','.join(map(str, all_pids))}); reopen with Cmd+Q to load {email}")
+                    extra_notes.append("app=needs-manual-reopen")
         else:
-            pids = find_macos_antigravity_pids()
-            if pids:
-                print(f"[{host}] Hint: Antigravity.app is running (PID: {','.join(map(str, pids))}); reopen with Cmd+Q to load {email}")
-                extra_notes.append("app=needs-manual-reopen")
-    elif stop_ssh_ls:
-        stopped, still = stop_linux_ssh_ls()
-        if stopped:
-            print(f"[{host}] Stopped old Antigravity 2.0 SSH server (PID: {','.join(map(str, stopped))}); next SSH reconnect will load {email}")
-            extra_notes.append(f"ssh_ls_stopped={','.join(map(str, stopped))}")
-        if still:
-            print(f"[{host}] Warning: Antigravity 2.0 SSH server (PID: {','.join(map(str, still))}) did not exit within 6s", file=sys.stderr)
-            extra_notes.append(f"ssh_ls_still={','.join(map(str, still))}")
+            write_active_credential(obj)
+            credential_written = True
+            reopen_status = "not-requested"
+            _emit(f"[{host}] Switched active credential to {alias} ({email})")
+            if stop_ssh_ls:
+                stopped, still = stop_linux_ssh_ls()
+                if stopped:
+                    _emit(f"[{host}] Stopped old Antigravity 2.0 SSH server (PID: {','.join(map(str, stopped))}); next SSH reconnect will load {email}")
+                    extra_notes.append(f"ssh_ls_stopped={','.join(map(str, stopped))}")
+                if still:
+                    _emit(f"[{host}] Warning: Antigravity 2.0 SSH server (PID: {','.join(map(str, still))}) did not exit within 6s", err=True)
+                    extra_notes.append(f"ssh_ls_still={','.join(map(str, still))}")
 
-    return {"host": host, "alias": alias, "email": email, "rt_hash": token_hash(obj), "notes": extra_notes}
+        post_hub = probe_live_hub()
+        live_email = post_hub.get("live_hub_email")
+        identity_confirmed = bool(live_email and email and str(live_email).strip().lower() == email.strip().lower())
+        suffix = f" ({', '.join(extra_notes)})" if extra_notes else f" ({reopen_status})"
+        detail = f"{email}{suffix}"
+
+        return {
+            "host": host,
+            "ok": ok,
+            "alias": alias,
+            "email": email,
+            "rt_hash": token_hash(obj),
+            "credential_written": credential_written,
+            "reopen_status": reopen_status,
+            "identity_confirmed": identity_confirmed,
+            "detail": detail,
+            "notes": extra_notes,
+        }
 
 
 def cmd_use(args: argparse.Namespace) -> int:
-    apply_local_switch(
-        args.account,
-        restart_app=bool(getattr(args, "restart_app", False)),
-        stop_ssh_ls=not bool(getattr(args, "no_stop_ssh_ls", False)),
-    )
-    return 0
+    as_json = bool(getattr(args, "json", False))
+    try:
+        info = apply_local_switch(
+            args.account,
+            restart_app=bool(getattr(args, "restart_app", False)),
+            stop_ssh_ls=not bool(getattr(args, "no_stop_ssh_ls", False)),
+            quiet=as_json,
+        )
+    except (LockContentionError, KeyError, ValueError):
+        raise
+    except Exception as exc:
+        if as_json:
+            out_err = {
+                "host": self_host(),
+                "ok": False,
+                "alias": str(args.account),
+                "email": "",
+                "credential_written": False,
+                "reopen_status": "not-requested",
+                "identity_confirmed": False,
+                "detail": str(exc),
+            }
+            print(json.dumps(out_err, ensure_ascii=False))
+            return 1
+        raise
+    if as_json:
+        out = {
+            "host": info["host"],
+            "ok": info["ok"],
+            "alias": info["alias"],
+            "email": info["email"],
+            "credential_written": info["credential_written"],
+            "reopen_status": info["reopen_status"],
+            "identity_confirmed": info["identity_confirmed"],
+            "detail": info["detail"],
+        }
+        print(json.dumps(out, ensure_ascii=False))
+    return 0 if info["ok"] else 1
 
 
 def cmd_save(args: argparse.Namespace) -> int:
-    cred = read_active_credential()
-    if not cred or token_hash(cred) == "-":
-        print("Error: no active credential found on this host to save.", file=sys.stderr)
-        return 1
+    with acquire_switch_lock():
+        cred = read_active_credential()
+        if not cred or token_hash(cred) == "-":
+            print("Error: no active credential found on this host to save.", file=sys.stderr)
+            return 1
 
-    explicit_email = getattr(args, "email", None)
-    email = explicit_email.strip() if isinstance(explicit_email, str) and explicit_email.strip() else infer_credential_email(cred)
-    if not email:
-        print("Error: could not determine account email for active credential; pass --email <address>.", file=sys.stderr)
-        return 1
+        explicit_email = getattr(args, "email", None)
+        email = explicit_email.strip() if isinstance(explicit_email, str) and explicit_email.strip() else infer_credential_email(cred)
+        if not email:
+            print("Error: could not determine account email for active credential; pass --email <address>.", file=sys.stderr)
+            return 1
 
-    raw_alias = getattr(args, "alias", None)
-    if isinstance(raw_alias, str) and raw_alias.strip():
-        alias = validate_alias(raw_alias.strip())
-    else:
-        matched = [
-            al for al, ob, _ in list_saved_accounts()
-            if str(ob.get("id_token_email") or "").lower() == email.lower()
-        ]
-        if matched:
-            alias = matched[0]
+        raw_alias = getattr(args, "alias", None)
+        if isinstance(raw_alias, str) and raw_alias.strip():
+            alias = validate_alias(raw_alias.strip())
         else:
-            local_part = re.sub(r"[^A-Za-z0-9._-]", "_", email.split("@", 1)[0]) or "account"
-            alias = validate_alias(local_part[:64])
+            matched = [
+                al for al, ob, _ in list_saved_accounts()
+                if str(ob.get("id_token_email") or "").lower() == email.lower()
+            ]
+            if matched:
+                alias = matched[0]
+            else:
+                local_part = re.sub(r"[^A-Za-z0-9._-]", "_", email.split("@", 1)[0]) or "account"
+                alias = validate_alias(local_part[:64])
 
-    ensure_accounts_dir()
-    clean = {k: v for k, v in cred.items() if k != "writer_id"}
-    clean["id_token_email"] = email
-    out = ACCOUNTS_DIR / f"{alias}.json"
-    write_secret_json(out, clean)
-    meta = load_meta()
-    meta[alias] = {
-        "email": email,
-        "updated_at": dt.datetime.now(dt.timezone.utc).isoformat(),
-    }
-    save_meta(meta)
-    # Re-align local Keychain + token files so id_token_email and all stores match.
-    write_active_credential(clean)
+        ensure_accounts_dir()
+        clean = {k: v for k, v in cred.items() if k != "writer_id"}
+        clean["id_token_email"] = email
+        out = ACCOUNTS_DIR / f"{alias}.json"
+        write_secret_json(out, clean)
+        meta = load_meta()
+        entry = dict(meta.get(alias) or {})
+        entry["email"] = email
+        entry["updated_at"] = dt.datetime.now(dt.timezone.utc).isoformat()
+        hub_info = probe_live_hub()
+        hub_email = hub_info.get("live_hub_email")
+        hub_tier = hub_info.get("live_hub_tier")
+        if isinstance(hub_email, str) and hub_email.strip().lower() == email.lower() and hub_tier in VALID_TIERS:
+            entry["hub_tier"] = hub_tier
+            entry["hub_tier_name"] = hub_info.get("live_hub_tier_name") or _tier_label(hub_tier)
+        meta[alias] = entry
+        save_meta(meta)
+        # Re-align local Keychain + token files so id_token_email and all stores match.
+        write_active_credential(clean)
 
-    rhash = token_hash(clean)
-    if getattr(args, "json", False):
-        print(json.dumps({"alias": alias, "email": email, "rt_hash": rhash, "updated": True}, ensure_ascii=False))
+        rhash = token_hash(clean)
+        if getattr(args, "json", False):
+            print(json.dumps({"alias": alias, "email": email, "rt_hash": rhash, "updated": True}, ensure_ascii=False))
+            return 0
+        print(f"Saved credential: {alias} -> {email} (rt_hash={rhash}, {out})")
         return 0
-    print(f"Saved credential: {alias} -> {email} (rt_hash={rhash}, {out})")
-    return 0
 
 
 def _existing_alias_email(alias: str) -> str | None:
@@ -1314,71 +2246,72 @@ def _interactive_add_account(
 ) -> dict[str, Any]:
     """Perform official browser OAuth login via `agy` without calling `/logout`."""
     alias = validate_alias(alias)
-    prev_cred = read_active_credential()
-    prev_email = (prev_cred or {}).get("id_token_email")
-    target_email = expected_email or _existing_alias_email(alias)
+    with acquire_switch_lock():
+        prev_cred = read_active_credential()
+        prev_email = (prev_cred or {}).get("id_token_email")
+        target_email = expected_email or _existing_alias_email(alias)
 
-    print(f"Preparing native OAuth login -> alias {alias!r} (without calling /logout).")
-    if target_email:
-        print(f"Please sign in with Google account: {target_email}")
-    if prev_email:
-        print(f"Backed up current credential ({prev_email}); it will be restored on cancel or error.")
+        print(f"Preparing native OAuth login -> alias {alias!r} (without calling /logout).")
+        if target_email:
+            print(f"Please sign in with Google account: {target_email}")
+        if prev_email:
+            print(f"Backed up current credential ({prev_email}); it will be restored on cancel or error.")
 
-    delete_active_credential_only_local()
-    print("Launching `agy`: complete sign-in in your browser, then exit `agy` (Ctrl+D twice or `/exit`).")
+        delete_active_credential_only_local()
+        print("Launching `agy`: complete sign-in in your browser, then exit `agy` (Ctrl+D twice or `/exit`).")
 
-    restored = False
-    try:
-        subprocess.run([agy_bin()], check=False)
-        new_cred = read_active_credential()
-        if not new_cred or not new_cred.get("id_token_email"):
-            raise RuntimeError("No new credential detected after `agy` exited.")
+        restored = False
+        try:
+            subprocess.run([agy_bin()], check=False)
+            new_cred = read_active_credential()
+            if not new_cred or not new_cred.get("id_token_email"):
+                raise RuntimeError("No new credential detected after `agy` exited.")
 
-        new_email = str(new_cred["id_token_email"])
-        if target_email and new_email.lower() != target_email.lower():
-            print(
-                f"Warning: signed in as {new_email}, but alias {alias!r} was previously bound to {target_email}.",
-                file=sys.stderr,
-            )
-            if sys.stdin.isatty():
-                ans = input(f"Overwrite alias {alias!r} with {new_email}? [y/N] ").strip().lower()
-                confirmed = ans in ("y", "yes")
+            new_email = str(new_cred["id_token_email"])
+            if target_email and new_email.lower() != target_email.lower():
+                print(
+                    f"Warning: signed in as {new_email}, but alias {alias!r} was previously bound to {target_email}.",
+                    file=sys.stderr,
+                )
+                if sys.stdin.isatty():
+                    ans = input(f"Overwrite alias {alias!r} with {new_email}? [y/N] ").strip().lower()
+                    confirmed = ans in ("y", "yes")
+                else:
+                    confirmed = False
+                if not confirmed:
+                    raise RuntimeError(f"Cancelled overwriting {alias!r} ({new_email} != {target_email})")
+
+            if prev_cred and token_hash(new_cred) == token_hash(prev_cred) and new_email == prev_email:
+                print(f"Detected identical credential ({new_email}); saving to {alias}.")
+
+            ensure_accounts_dir()
+            clean = {k: v for k, v in new_cred.items() if k != "writer_id"}
+            write_secret_json(ACCOUNTS_DIR / f"{alias}.json", clean)
+            meta = load_meta()
+            entry = dict(meta.get(alias) or {})
+            entry["email"] = new_email
+            entry["updated_at"] = dt.datetime.now(dt.timezone.utc).isoformat()
+            meta[alias] = entry
+            save_meta(meta)
+            print(f"Saved credential: {alias} ({new_email})")
+
+            if restore_prev and prev_cred:
+                write_active_credential(prev_cred)
+                restored = True
+                print(f"Restored previous active credential: {prev_email}")
             else:
-                confirmed = False
-            if not confirmed:
-                raise RuntimeError(f"Cancelled overwriting {alias!r} ({new_email} != {target_email})")
-
-        if prev_cred and token_hash(new_cred) == token_hash(prev_cred) and new_email == prev_email:
-            print(f"Detected identical credential ({new_email}); saving to {alias}.")
-
-        ensure_accounts_dir()
-        clean = {k: v for k, v in new_cred.items() if k != "writer_id"}
-        write_secret_json(ACCOUNTS_DIR / f"{alias}.json", clean)
-        meta = load_meta()
-        meta[alias] = {
-            "email": new_email,
-            "updated_at": dt.datetime.now(dt.timezone.utc).isoformat(),
-        }
-        save_meta(meta)
-        print(f"Saved credential: {alias} ({new_email})")
-
-        if restore_prev and prev_cred:
-            write_active_credential(prev_cred)
-            restored = True
-            print(f"Restored previous active credential: {prev_email}")
-        else:
-            _sync_token_file_from_active(new_cred)
-        return clean
-    except KeyboardInterrupt:
-        if prev_cred and not restored:
-            write_active_credential(prev_cred)
-            print(f"\nRestored previous credential: {prev_email}", file=sys.stderr)
-        raise
-    except Exception:
-        if prev_cred and not restored:
-            write_active_credential(prev_cred)
-            print(f"Restored previous credential: {prev_email}", file=sys.stderr)
-        raise
+                _sync_token_file_from_active(new_cred)
+            return clean
+        except KeyboardInterrupt:
+            if prev_cred and not restored:
+                write_active_credential(prev_cred)
+                print(f"\nRestored previous credential: {prev_email}", file=sys.stderr)
+            raise
+        except Exception:
+            if prev_cred and not restored:
+                write_active_credential(prev_cred)
+                print(f"Restored previous credential: {prev_email}", file=sys.stderr)
+            raise
 
 
 def cmd_add(args: argparse.Namespace) -> int:
@@ -1388,6 +2321,8 @@ def cmd_add(args: argparse.Namespace) -> int:
             restore_prev=bool(args.restore_prev),
         )
         return 0
+    except LockContentionError:
+        raise
     except KeyboardInterrupt:
         print("\nCancelled.", file=sys.stderr)
         return 130
@@ -1398,21 +2333,22 @@ def cmd_add(args: argparse.Namespace) -> int:
 
 def cmd_rm(args: argparse.Namespace) -> int:
     """Safely remove saved account file (exact alias/email match; keeps active credential)."""
-    alias, obj, _ = resolve_exact_account(args.account)
-    email = str(obj.get("id_token_email") or "")
-    target_path = ACCOUNTS_DIR / f"{alias}.json"
+    with acquire_switch_lock():
+        alias, obj, _ = resolve_exact_account(args.account)
+        email = str(obj.get("id_token_email") or "")
+        target_path = ACCOUNTS_DIR / f"{alias}.json"
 
-    active = read_active_credential()
-    if active and str(active.get("id_token_email") or "").lower() == email.lower():
-        print(f"Note: {email} is currently active on this host; removing the saved copy will not sign out active sessions.")
+        active = read_active_credential()
+        if active and str(active.get("id_token_email") or "").lower() == email.lower():
+            print(f"Note: {email} is currently active on this host; removing the saved copy will not sign out active sessions.")
 
-    if target_path.exists():
-        target_path.unlink()
-    meta = load_meta()
-    if alias in meta:
-        del meta[alias]
-        save_meta(meta)
-    print(f"[{self_host()}] Removed saved account: {alias} ({email})")
+        if target_path.exists():
+            target_path.unlink()
+        meta = load_meta()
+        if alias in meta:
+            del meta[alias]
+            save_meta(meta)
+        print(f"[{self_host()}] Removed saved account: {alias} ({email})")
 
     me = self_host()
     if getattr(args, "all_hosts", False) or getattr(args, "hosts", None):
@@ -1551,10 +2487,10 @@ for item in p["items"]:
             results[alias] = "up-to-date"
             cur_meta = meta.get(alias, {})
             if not isinstance(cur_meta, dict) or "updated_at" not in cur_meta or "plan" in cur_meta or "source" in cur_meta:
-                meta[alias] = {
-                    "email": inc_meta["email"],
-                    "updated_at": (cur_meta.get("updated_at") if isinstance(cur_meta, dict) else None) or inc_meta["updated_at"],
-                }
+                preserved = {k: v for k, v in (cur_meta.items() if isinstance(cur_meta, dict) else []) if k not in ("plan", "source")}
+                preserved["email"] = inc_meta["email"]
+                preserved["updated_at"] = preserved.get("updated_at") or inc_meta["updated_at"]
+                meta[alias] = preserved
                 meta_changed = True
             continue
         if not force:
@@ -1568,7 +2504,10 @@ for item in p["items"]:
                 continue
 
     w(target, inc_tok)
-    meta[alias] = inc_meta
+    prev_m = meta.get(alias, {})
+    merged_m = {k: v for k, v in (prev_m.items() if isinstance(prev_m, dict) else []) if k not in ("plan", "source")}
+    merged_m.update(inc_meta)
+    meta[alias] = merged_m
     synced += 1
     results[alias] = "synced"
     meta_changed = True
@@ -1734,19 +2673,32 @@ def _switch_targets(
         email = str(obj.get("id_token_email", ""))
         if host == me:
             try:
-                if as_json:
-                    import contextlib, io
-                    buf = io.StringIO()
-                    with contextlib.redirect_stdout(buf):
-                        info = apply_local_switch(alias, restart_app=restart_app, stop_ssh_ls=stop_ssh_ls)
-                else:
-                    info = apply_local_switch(alias, restart_app=restart_app, stop_ssh_ls=stop_ssh_ls)
-                suffix = f" ({', '.join(info['notes'])})" if info["notes"] else " (ok)"
-                results.append({"host": host, "ok": True, "alias": alias, "email": email, "detail": f"{email}{suffix}"})
+                info = apply_local_switch(alias, restart_app=restart_app, stop_ssh_ls=stop_ssh_ls, quiet=as_json)
+                results.append({
+                    "host": host,
+                    "ok": bool(info["ok"]),
+                    "alias": alias,
+                    "email": email,
+                    "credential_written": bool(info["credential_written"]),
+                    "reopen_status": str(info["reopen_status"]),
+                    "identity_confirmed": bool(info["identity_confirmed"]),
+                    "detail": str(info["detail"]),
+                })
+            except LockContentionError:
+                raise
             except Exception as exc:
                 if not as_json:
                     print(f"[{host}] FAIL: {exc}", file=sys.stderr)
-                results.append({"host": host, "ok": False, "alias": alias, "email": email, "detail": str(exc)})
+                results.append({
+                    "host": host,
+                    "ok": False,
+                    "alias": alias,
+                    "email": email,
+                    "credential_written": False,
+                    "reopen_status": "not-requested",
+                    "identity_confirmed": False,
+                    "detail": str(exc),
+                })
             continue
 
         try:
@@ -1888,6 +2840,15 @@ def cmd_all_status(args: argparse.Namespace) -> int:
                     "active_email": None,
                     "rt_hash": "-",
                     "app2_runtime": "legacy/non-json",
+                    "ide_pids": [],
+                    "ide_version": None,
+                    "hub_pids": [],
+                    "live_hub_email": None,
+                    "live_hub_tier": None,
+                    "live_hub_tier_name": None,
+                    "active_trajectories": 0,
+                    "client_busy": False,
+                    "identity_confirmed": False,
                     "warnings": [out] if proc.returncode != 0 else [],
                     "notes": [],
                 })
@@ -1904,6 +2865,15 @@ def cmd_all_status(args: argparse.Namespace) -> int:
                 "active_email": None,
                 "rt_hash": "-",
                 "app2_runtime": "unreachable",
+                "ide_pids": [],
+                "ide_version": None,
+                "hub_pids": [],
+                "live_hub_email": None,
+                "live_hub_tier": None,
+                "live_hub_tier_name": None,
+                "active_trajectories": 0,
+                "client_busy": False,
+                "identity_confirmed": False,
                 "warnings": [err],
                 "notes": [],
             })
@@ -2078,6 +3048,235 @@ def cmd_init(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_meta(args: argparse.Namespace) -> int:
+    """View or update per-account governance metadata (note, disabled, tier override)."""
+    alias, obj, _ = resolve_account(args.alias)
+    email = str(obj.get("id_token_email", ""))
+
+    note_arg = getattr(args, "note", None)
+    disable_flag = bool(getattr(args, "disable", False))
+    enable_flag = bool(getattr(args, "enable", False))
+    tier_arg = getattr(args, "tier", None)
+    mutating = (note_arg is not None) or disable_flag or enable_flag or (tier_arg is not None)
+
+    if mutating:
+        with acquire_switch_lock():
+            meta = load_meta()
+            entry = dict(meta.get(alias) or {})
+            if email and not entry.get("email"):
+                entry["email"] = email
+            if note_arg is not None:
+                cleaned_note = str(note_arg).strip()
+                if cleaned_note:
+                    entry["note"] = cleaned_note
+                else:
+                    entry.pop("note", None)
+            if disable_flag:
+                entry["disabled"] = True
+            elif enable_flag:
+                entry.pop("disabled", None)
+            if tier_arg is not None:
+                t_norm = str(tier_arg).strip().lower()
+                if t_norm == "auto":
+                    entry.pop("tier_override", None)
+                elif t_norm in VALID_TIERS:
+                    entry["tier_override"] = t_norm
+                else:
+                    raise ValueError(f"Unsupported tier {tier_arg!r}; expected auto, pro, ultra, or free")
+            meta[alias] = entry
+            save_meta(meta)
+    else:
+        entry = dict(load_meta().get(alias) or {})
+
+    cached_quota = _load_quota_cache().get("accounts", {})
+    q_entry = cached_quota.get(alias) if isinstance(cached_quota.get(alias), dict) else None
+    tier, tier_label, tier_source = infer_account_tier(entry, q_entry)
+    raw_override = str(entry.get("tier_override") or "").strip().lower()
+    tier_override = raw_override if raw_override in VALID_TIERS else None
+
+    result = {
+        "alias": alias,
+        "email": email,
+        "note": str(entry.get("note") or ""),
+        "disabled": bool(entry.get("disabled", False)),
+        "tier_override": tier_override,
+        "tier": tier,
+        "tier_label": tier_label,
+        "tier_source": tier_source,
+    }
+    if getattr(args, "json", False):
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        return 0
+
+    status_txt = "disabled" if result["disabled"] else "active"
+    tier_txt = f"{result['tier_label'] or 'unknown'} ({result['tier_source']})"
+    note_txt = f" | note={result['note']!r}" if result["note"] else ""
+    print(f"{alias}: {status_txt} | tier={tier_txt}{note_txt}")
+    return 0
+
+
+def _build_non_secret_export() -> dict[str, Any]:
+    cfg = load_config()
+    safe_cfg = {
+        "self_host": cfg.get("self_host", "local"),
+        "hosts": list(cfg.get("hosts") or ["local"]),
+        "ssh_targets": dict(cfg.get("ssh_targets") or {}),
+        "host_aliases": dict(cfg.get("host_aliases") or {}),
+        "launchd_label": cfg.get("launchd_label", DEFAULT_LAUNCHD_LABEL),
+    }
+    meta = load_meta()
+    safe_meta: dict[str, dict[str, Any]] = {}
+    for alias in sorted(meta.keys()):
+        raw = meta.get(alias)
+        if not isinstance(raw, dict):
+            continue
+        note = str(raw.get("note") or "")
+        disabled = bool(raw.get("disabled", False))
+        raw_override = str(raw.get("tier_override") or "").strip().lower()
+        tier_override = raw_override if raw_override in VALID_TIERS else None
+        if note or disabled or tier_override is not None:
+            safe_meta[alias] = {
+                "note": note,
+                "disabled": disabled,
+                "tier_override": tier_override,
+            }
+    return {
+        "schema_version": 1,
+        "exported_at": dt.datetime.now(dt.timezone.utc).isoformat(),
+        "config": safe_cfg,
+        "account_meta": safe_meta,
+    }
+
+
+def cmd_config_export(args: argparse.Namespace) -> int:
+    """Export non-secret host config and per-account governance metadata (zero tokens/credentials)."""
+    payload = _build_non_secret_export()
+    out_path_raw = getattr(args, "output", None)
+    if isinstance(out_path_raw, str) and out_path_raw.strip():
+        dst = Path(out_path_raw).expanduser()
+        write_secret_json(dst, payload)
+        print(f"Exported non-secret config to {dst} (hosts={len(payload['config']['hosts'])}, account_meta={len(payload['account_meta'])})")
+        return 0
+    print(json.dumps(payload, ensure_ascii=False, indent=2))
+    return 0
+
+
+def cmd_config_import(args: argparse.Namespace) -> int:
+    """Import non-secret host config and per-account governance metadata (never touches tokens)."""
+    src = Path(args.path).expanduser()
+    if not src.is_file():
+        raise ValueError(f"Config export file not found: {src}")
+    try:
+        raw = json.loads(src.read_text(encoding="utf-8"))
+    except Exception as exc:
+        raise ValueError(f"Invalid JSON in {src}: {exc}") from exc
+    if not isinstance(raw, dict):
+        raise ValueError("Config export root must be a JSON object.")
+    if raw.get("schema_version") != 1:
+        raise ValueError(f"Unsupported schema_version: {raw.get('schema_version')!r} (expected 1)")
+
+    raw_cfg = raw.get("config")
+    raw_meta = raw.get("account_meta")
+    if raw_cfg is not None and not isinstance(raw_cfg, dict):
+        raise ValueError("Field 'config' must be a JSON object.")
+    if raw_meta is not None and not isinstance(raw_meta, dict):
+        raise ValueError("Field 'account_meta' must be a JSON object.")
+
+    new_cfg: dict[str, Any] | None = None
+    if isinstance(raw_cfg, dict):
+        base = load_config()
+        if isinstance(raw_cfg.get("self_host"), str) and raw_cfg["self_host"].strip():
+            base["self_host"] = validate_host_token(raw_cfg["self_host"].strip(), cfg=base)
+        if isinstance(raw_cfg.get("hosts"), list) and raw_cfg["hosts"]:
+            cleaned_hosts: list[str] = []
+            for h in raw_cfg["hosts"]:
+                canon = validate_host_token(str(h).strip(), cfg=base)
+                if canon not in cleaned_hosts:
+                    cleaned_hosts.append(canon)
+            if base["self_host"] not in cleaned_hosts:
+                cleaned_hosts.insert(0, base["self_host"])
+            base["hosts"] = cleaned_hosts
+        if isinstance(raw_cfg.get("ssh_targets"), dict):
+            cleaned_targets: dict[str, str] = {}
+            for k, v in raw_cfg["ssh_targets"].items():
+                hk = validate_host_token(str(k).strip(), cfg=base)
+                tv = str(v).strip()
+                if not HOST_TOKEN_RE.match(tv):
+                    raise ValueError(f"Invalid ssh_target {tv!r} for host {hk!r}")
+                cleaned_targets[hk] = tv
+            base["ssh_targets"] = cleaned_targets
+        if isinstance(raw_cfg.get("host_aliases"), dict):
+            cleaned_aliases: dict[str, str] = {}
+            for k, v in raw_cfg["host_aliases"].items():
+                ak = str(k).strip().lower()
+                if not ak or not HOST_TOKEN_RE.match(ak):
+                    raise ValueError(f"Invalid host alias {k!r}")
+                cleaned_aliases[ak] = validate_host_token(str(v).strip(), cfg=base)
+            base["host_aliases"] = cleaned_aliases
+        if isinstance(raw_cfg.get("launchd_label"), str) and raw_cfg["launchd_label"].strip():
+            lbl = raw_cfg["launchd_label"].strip()
+            if not LABEL_RE.match(lbl):
+                raise ValueError(f"Invalid launchd_label {lbl!r}")
+            base["launchd_label"] = lbl
+        new_cfg = base
+
+    imported_meta_aliases: list[str] = []
+    sanitized_meta_updates: dict[str, dict[str, Any]] = {}
+    if isinstance(raw_meta, dict):
+        for raw_alias, entry in raw_meta.items():
+            alias = validate_alias(str(raw_alias).strip())
+            if not isinstance(entry, dict):
+                raise ValueError(f"account_meta[{alias!r}] must be a JSON object")
+            note = str(entry.get("note") or "").strip() if entry.get("note") is not None else ""
+            disabled = bool(entry.get("disabled", False))
+            raw_ov = entry.get("tier_override")
+            tier_override: str | None = None
+            if raw_ov is not None and str(raw_ov).strip() != "":
+                ov_low = str(raw_ov).strip().lower()
+                if ov_low not in VALID_TIERS:
+                    raise ValueError(f"Invalid tier_override {raw_ov!r} for alias {alias!r}")
+                tier_override = ov_low
+            sanitized_meta_updates[alias] = {
+                "note": note,
+                "disabled": disabled,
+                "tier_override": tier_override,
+            }
+            imported_meta_aliases.append(alias)
+
+    with acquire_switch_lock():
+        if new_cfg is not None:
+            save_config(new_cfg)
+        if sanitized_meta_updates:
+            meta = load_meta()
+            for alias, upd in sanitized_meta_updates.items():
+                cur = dict(meta.get(alias) or {})
+                if upd["note"]:
+                    cur["note"] = upd["note"]
+                else:
+                    cur.pop("note", None)
+                if upd["disabled"]:
+                    cur["disabled"] = True
+                else:
+                    cur.pop("disabled", None)
+                if upd["tier_override"] is not None:
+                    cur["tier_override"] = upd["tier_override"]
+                else:
+                    cur.pop("tier_override", None)
+                meta[alias] = cur
+            save_meta(meta)
+
+    hosts_count = len((new_cfg or load_config()).get("hosts") or [])
+    if getattr(args, "json", False):
+        print(json.dumps({
+            "ok": True,
+            "imported_hosts": hosts_count,
+            "imported_meta_aliases": sorted(imported_meta_aliases),
+        }, ensure_ascii=False, indent=2))
+        return 0
+    print(f"Imported non-secret config from {src} (hosts={hosts_count}, account_meta={len(imported_meta_aliases)})")
+    return 0
+
+
 _QUOTA_META_LOCK = threading.Lock()
 
 
@@ -2085,6 +3284,62 @@ def quota_cache_path() -> Path:
     cache_root = os.environ.get("XDG_CACHE_HOME")
     base = Path(cache_root) if cache_root else (Path.home() / ".cache")
     return base / "agy-acct" / "quota.json"
+
+
+def _classify_bucket_pool(bucket_id: str, group_name: str = "") -> str:
+    """Classify a quota bucket into canonical pool tags:
+    'gemini-shared', 'gemini-dedicated', 'claude-gpt', or 'other'.
+    """
+    bid = bucket_id.strip().lower()
+    gname = group_name.strip().lower()
+    if bid:
+        if bid.startswith("gemini-argon") or bid.startswith("gemini-carbon") or "argon" in bid or "carbon" in bid:
+            return "gemini-dedicated"
+        if bid in ("gemini-weekly", "gemini-5h") or bid.startswith("gemini-"):
+            return "gemini-shared"
+        if bid.startswith("3p-") or "claude" in bid or bid == "3p":
+            return "claude-gpt"
+    if "argon" in gname or "carbon" in gname:
+        return "gemini-dedicated"
+    if "gemini" in gname:
+        return "gemini-shared"
+    if "claude" in gname or "3p" in gname or "gpt" in gname:
+        return "claude-gpt"
+    return "other"
+
+
+def _bucket_pool(bucket: dict[str, Any], group_name: str = "") -> str:
+    raw = str(bucket.get("pool") or "").strip().lower()
+    if raw in ("gemini-shared", "gemini-dedicated", "claude-gpt", "other"):
+        # Defensive check: dedicated id markers always override mislabeled pool
+        bid = str(bucket.get("id", "")).strip().lower()
+        if "argon" in bid or "carbon" in bid:
+            return "gemini-dedicated"
+        return raw
+    return _classify_bucket_pool(str(bucket.get("id", "")), group_name)
+
+
+def _is_dedicated_bucket(bucket: dict[str, Any], group_name: str = "") -> bool:
+    return _bucket_pool(bucket, group_name) == "gemini-dedicated"
+
+
+def _ensure_groups_have_pools(groups: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    normalized: list[dict[str, Any]] = []
+    for g in groups:
+        if not isinstance(g, dict):
+            continue
+        gname = str(g.get("name", ""))
+        new_buckets: list[dict[str, Any]] = []
+        for b in g.get("buckets") or []:
+            if not isinstance(b, dict):
+                continue
+            nb = dict(b)
+            nb["pool"] = _bucket_pool(nb, gname)
+            if "ready" not in nb:
+                nb["ready"] = _is_bucket_ready(nb)
+            new_buckets.append(nb)
+        normalized.append({"name": gname, "buckets": new_buckets})
+    return normalized
 
 
 def _normalize_usage(payload: dict[str, Any]) -> list[dict[str, Any]] | None:
@@ -2102,6 +3357,7 @@ def _normalize_usage(payload: dict[str, Any]) -> list[dict[str, Any]] | None:
     for g in raw_groups:
         if not isinstance(g, dict):
             continue
+        gname = str(g.get("name", ""))
         raw_buckets = g.get("buckets")
         if not isinstance(raw_buckets, list):
             raw_buckets = []
@@ -2120,10 +3376,12 @@ def _normalize_usage(payload: dict[str, Any]) -> list[dict[str, Any]] | None:
                     rf = None
             else:
                 rf = None
+            bid = str(b.get("id", ""))
             bucket_dict = {
-                "id": str(b.get("id", "")),
+                "id": bid,
                 "name": str(b.get("name", "")),
                 "window": str(b.get("window", "")),
+                "pool": _classify_bucket_pool(bid, gname),
                 "remaining_fraction": rf,
                 "reset_time": b.get("reset_time") if isinstance(b.get("reset_time"), str) else None,
                 "disabled": disabled,
@@ -2132,7 +3390,7 @@ def _normalize_usage(payload: dict[str, Any]) -> list[dict[str, Any]] | None:
             bucket_dict["ready"] = _is_bucket_ready(bucket_dict)
             buckets.append(bucket_dict)
         groups.append({
-            "name": str(g.get("name", "")),
+            "name": gname,
             "buckets": buckets,
         })
     return groups
@@ -2203,6 +3461,44 @@ def _execute_agy_usage(cwd: str, env: dict[str, str], timeout: int) -> tuple[lis
     return _parse_usage_output(stdout, stderr)
 
 
+def _persist_rotated_token(alias: str, orig_obj: dict[str, Any], updated_cred: dict[str, Any]) -> tuple[bool, str]:
+    """Persist rotated refresh_token back to ACCOUNTS_DIR/<alias>.json under .switch.lock."""
+    orig_rhash = token_hash(orig_obj)
+    if not isinstance(updated_cred, dict):
+        return False, orig_rhash
+    new_tok = updated_cred.get("token")
+    if not isinstance(new_tok, dict) or not new_tok.get("refresh_token"):
+        return False, orig_rhash
+    cand_hash = token_hash(updated_cred)
+    if cand_hash == orig_rhash:
+        return False, orig_rhash
+
+    orig_email = str(orig_obj.get("id_token_email") or "").strip().lower()
+    upd_email = str(updated_cred.get("id_token_email") or "").strip().lower()
+    if orig_email and upd_email and orig_email != upd_email:
+        return False, orig_rhash
+
+    merged_obj = {k: v for k, v in orig_obj.items() if k != "writer_id"}
+    merged_tok = dict(orig_obj.get("token") or {})
+    merged_tok.update(new_tok)
+    merged_obj["token"] = merged_tok
+    if not merged_obj.get("id_token_email") and updated_cred.get("id_token_email"):
+        merged_obj["id_token_email"] = updated_cred.get("id_token_email")
+    if not merged_obj.get("auth_method") and updated_cred.get("auth_method"):
+        merged_obj["auth_method"] = updated_cred.get("auth_method")
+
+    with acquire_switch_lock():
+        with _QUOTA_META_LOCK:
+            write_secret_json(ACCOUNTS_DIR / f"{alias}.json", merged_obj)
+            meta = load_meta()
+            entry = dict(meta.get(alias) or {})
+            entry["email"] = str(merged_obj.get("id_token_email", entry.get("email", "")))
+            entry["updated_at"] = dt.datetime.now(dt.timezone.utc).isoformat()
+            meta[alias] = entry
+            save_meta(meta)
+    return True, cand_hash
+
+
 def _run_agy_usage_isolated(alias: str, obj: dict[str, Any], timeout: int) -> dict[str, Any]:
     tmp = tempfile.mkdtemp(prefix="agy-acct-quota-")
     os.chmod(tmp, 0o700)
@@ -2234,29 +3530,9 @@ def _run_agy_usage_isolated(alias: str, obj: dict[str, Any], timeout: int) -> di
         if groups is not None and token_file.exists():
             try:
                 updated_cred = json.loads(token_file.read_text(encoding="utf-8"))
-                if isinstance(updated_cred, dict):
-                    new_tok = updated_cred.get("token")
-                    if isinstance(new_tok, dict) and new_tok.get("refresh_token"):
-                        cand_hash = token_hash(updated_cred)
-                        if cand_hash != new_rhash:
-                            merged_obj = dict(obj)
-                            merged_tok = dict(obj.get("token") or {})
-                            merged_tok.update(new_tok)
-                            merged_obj["token"] = merged_tok
-                            if not merged_obj.get("id_token_email") and updated_cred.get("id_token_email"):
-                                merged_obj["id_token_email"] = updated_cred.get("id_token_email")
-                            if not merged_obj.get("auth_method") and updated_cred.get("auth_method"):
-                                merged_obj["auth_method"] = updated_cred.get("auth_method")
-                            write_secret_json(ACCOUNTS_DIR / f"{alias}.json", merged_obj)
-                            with _QUOTA_META_LOCK:
-                                meta = load_meta()
-                                entry = meta.get(alias, {})
-                                entry["email"] = str(merged_obj.get("id_token_email", entry.get("email", "")))
-                                entry["updated_at"] = dt.datetime.now(dt.timezone.utc).isoformat()
-                                meta[alias] = entry
-                                save_meta(meta)
-                            new_rhash = cand_hash
-                            token_rotated = True
+                token_rotated, new_rhash = _persist_rotated_token(alias, obj, updated_cred)
+            except LockContentionError:
+                raise
             except Exception:
                 pass
 
@@ -2273,17 +3549,30 @@ def _run_agy_usage_isolated(alias: str, obj: dict[str, Any], timeout: int) -> di
         shutil.rmtree(tmp, ignore_errors=True)
 
 
-def _run_agy_usage_live(obj: dict[str, Any], timeout: int) -> dict[str, Any]:
+def _run_agy_usage_live(obj: dict[str, Any], timeout: int, *, alias: str | None = None) -> dict[str, Any]:
     env = os.environ.copy()
     env["AGY_CLI_DISABLE_AUTO_UPDATE"] = "1"
     groups, err, needs_login = _execute_agy_usage(cwd=str(Path.home()), env=env, timeout=timeout)
+
+    token_rotated = False
+    new_rhash = token_hash(obj)
+    if groups is not None and alias:
+        try:
+            live_after = read_active_credential()
+            if isinstance(live_after, dict):
+                token_rotated, new_rhash = _persist_rotated_token(alias, obj, live_after)
+        except LockContentionError:
+            raise
+        except Exception:
+            pass
+
     return {
         "ok": groups is not None,
         "source": "live",
         "error": err,
         "needs_login": needs_login,
-        "token_rotated": False,
-        "rt_hash": token_hash(obj),
+        "token_rotated": token_rotated,
+        "rt_hash": new_rhash,
         "groups": groups or [],
     }
 
@@ -2369,22 +3658,70 @@ def _quota_group_by_keyword(item: dict[str, Any], keyword: str) -> dict[str, Any
     return None
 
 
+def _gemini_shared_buckets(item: dict[str, Any]) -> list[dict[str, Any]]:
+    """Return all shared Gemini buckets across groups, strictly isolating dedicated pools."""
+    if not (item.get("ok") or item.get("stale")):
+        return []
+    result: list[dict[str, Any]] = []
+    for g in item.get("groups") or []:
+        if not isinstance(g, dict):
+            continue
+        gname = str(g.get("name", ""))
+        g_is_gemini = "gemini" in gname.lower()
+        for b in g.get("buckets") or []:
+            if not isinstance(b, dict):
+                continue
+            pool = _bucket_pool(b, gname)
+            if pool == "gemini-dedicated":
+                continue
+            if pool == "gemini-shared":
+                result.append(b)
+            elif pool == "claude-gpt":
+                continue
+            elif g_is_gemini:
+                result.append(b)
+    return result
+
+
+def _claude_buckets(item: dict[str, Any]) -> list[dict[str, Any]]:
+    if not (item.get("ok") or item.get("stale")):
+        return []
+    result: list[dict[str, Any]] = []
+    for g in item.get("groups") or []:
+        if not isinstance(g, dict):
+            continue
+        gname = str(g.get("name", ""))
+        g_is_claude = "claude" in gname.lower()
+        for b in g.get("buckets") or []:
+            if not isinstance(b, dict):
+                continue
+            pool = _bucket_pool(b, gname)
+            if pool == "claude-gpt":
+                result.append(b)
+            elif pool == "other" and g_is_claude:
+                result.append(b)
+    return result
+
+
 def _gemini_weekly_bucket(item: dict[str, Any]) -> dict[str, Any] | None:
-    group = _quota_group_by_keyword(item, "gemini")
-    if group is None:
-        return None
-    for b in group.get("buckets") or []:
+    for b in _gemini_shared_buckets(item):
         if not b.get("disabled") and str(b.get("window", "")).lower() == "weekly":
             return b
     return None
 
 
 def _quota_group_effective_fraction(item: dict[str, Any], keyword: str) -> float | None:
-    group = _quota_group_by_keyword(item, keyword)
-    if group is None:
+    if not (item.get("ok") or item.get("stale")):
         return None
+    if keyword == "gemini":
+        buckets = _gemini_shared_buckets(item)
+    elif keyword == "claude":
+        buckets = _claude_buckets(item)
+    else:
+        group = _quota_group_by_keyword(item, keyword)
+        buckets = (group.get("buckets") or []) if group is not None else []
     fracs: list[float] = []
-    for b in group.get("buckets") or []:
+    for b in buckets:
         if b.get("disabled"):
             continue
         rf = b.get("remaining_fraction")
@@ -2400,10 +3737,7 @@ def _quota_group_effective_fraction(item: dict[str, Any], keyword: str) -> float
 
 
 def _is_gemini_ready(item: dict[str, Any]) -> bool:
-    group = _quota_group_by_keyword(item, "gemini")
-    if group is None:
-        return False
-    return any(_is_bucket_ready(b) for b in group.get("buckets") or [])
+    return any(_is_bucket_ready(b) for b in _gemini_shared_buckets(item))
 
 
 def _is_gemini_weekly_ready(item: dict[str, Any]) -> bool:
@@ -2411,45 +3745,81 @@ def _is_gemini_weekly_ready(item: dict[str, Any]) -> bool:
     return weekly is not None and _is_bucket_ready(weekly)
 
 
-def _gemini_cd_sort_key(item: dict[str, Any]) -> tuple[int, float, float, str, str]:
+def _is_paid_tier(item: dict[str, Any]) -> bool:
+    return str(item.get("tier") or "").strip().lower() in ("pro", "ultra")
+
+
+def _gemini_cd_sort_key(
+    item: dict[str, Any],
+    *,
+    pro_first: bool = False,
+) -> tuple[int, float, int, float, str, str]:
     alias = str(item.get("alias", ""))
     alias_lower = alias.lower()
+    is_paid = _is_paid_tier(item)
+    paid_rank = 0 if is_paid else 1
+
+    if bool(item.get("disabled", False)):
+        return (7 if pro_first else 5, 0.0, 0, 0.0, alias_lower, alias)
+
+    error_tier = 6 if pro_first else 4
     if not (item.get("ok") or item.get("stale")):
-        return (4, 0.0, 0.0, alias_lower, alias)
+        return (error_tier, 0.0, 0, 0.0, alias_lower, alias)
     weekly = _gemini_weekly_bucket(item)
     if weekly is None:
-        return (4, 0.0, 0.0, alias_lower, alias)
+        return (error_tier, 0.0, 0, 0.0, alias_lower, alias)
     rf_raw = weekly.get("remaining_fraction")
     if rf_raw is None:
-        return (4, 0.0, 0.0, alias_lower, alias)
+        return (error_tier, 0.0, 0, 0.0, alias_lower, alias)
     try:
         rf = float(rf_raw)
     except (TypeError, ValueError):
-        return (4, 0.0, 0.0, alias_lower, alias)
+        return (error_tier, 0.0, 0, 0.0, alias_lower, alias)
     if math.isnan(rf) or math.isinf(rf):
-        return (4, 0.0, 0.0, alias_lower, alias)
+        return (error_tier, 0.0, 0, 0.0, alias_lower, alias)
     if _is_bucket_ready(weekly):
-        return (2, 0.0, 0.0, alias_lower, alias)
+        ready_tier = (2 if is_paid else 4) if pro_first else 2
+        return (ready_tier, 0.0, paid_rank if pro_first else 0, 0.0, alias_lower, alias)
     reset_dt = _parse_iso_dt(weekly.get("reset_time"))
     if reset_dt is None:
-        return (4, 0.0, 0.0, alias_lower, alias)
+        return (error_tier, 0.0, 0, 0.0, alias_lower, alias)
     pct = _displayed_percent(rf)
     ts = reset_dt.timestamp()
     if pct >= 1:
-        return (1, ts, -rf, alias_lower, alias)
-    return (3, ts, 0.0, alias_lower, alias)
+        active_tier = (1 if is_paid else 3) if pro_first else 1
+        return (active_tier, ts, paid_rank if pro_first else 0, -rf, alias_lower, alias)
+    depleted_tier = 5 if pro_first else 3
+    return (depleted_tier, ts, paid_rank if pro_first else 0, 0.0, alias_lower, alias)
 
 
-def _sort_quota_accounts(accounts: list[dict[str, Any]], sort_mode: str = "name") -> list[dict[str, Any]]:
-    if sort_mode == "name":
-        return sorted(accounts, key=lambda it: (str(it.get("alias", "")).lower(), str(it.get("alias", ""))))
+def _sort_quota_accounts(
+    accounts: list[dict[str, Any]],
+    sort_mode: str = "name",
+    *,
+    pro_first: bool = False,
+) -> list[dict[str, Any]]:
     if sort_mode == "cd":
-        return sorted(accounts, key=_gemini_cd_sort_key)
-    if sort_mode == "ready":
-        def _ready_key(it: dict[str, Any]) -> tuple[int, int, int, float, str, str]:
+        return sorted(accounts, key=lambda it: _gemini_cd_sort_key(it, pro_first=pro_first))
+
+    if sort_mode == "name":
+        def _name_key(it: dict[str, Any]) -> tuple[int, int, str, str]:
             alias = str(it.get("alias", ""))
+            disabled = 1 if bool(it.get("disabled", False)) else 0
+            paid_rank = (0 if _is_paid_tier(it) else 1) if (pro_first and not disabled) else 0
+            return (disabled, paid_rank, alias.lower(), alias)
+        return sorted(accounts, key=_name_key)
+
+    if sort_mode == "ready":
+        def _ready_key(it: dict[str, Any]) -> tuple[int, int, int, int, int, float, str, str]:
+            alias = str(it.get("alias", ""))
+            disabled = 1 if bool(it.get("disabled", False)) else 0
+            if disabled:
+                return (1, 0, 1, 1, 1, 0.0, alias.lower(), alias)
+            paid_rank = (0 if _is_paid_tier(it) else 1) if pro_first else 0
             frac = _quota_group_effective_fraction(it, "gemini")
             return (
+                0,
+                paid_rank,
                 0 if _is_gemini_weekly_ready(it) else 1,
                 0 if _is_gemini_ready(it) else 1,
                 0 if frac is not None else 1,
@@ -2458,17 +3828,25 @@ def _sort_quota_accounts(accounts: list[dict[str, Any]], sort_mode: str = "name"
                 alias,
             )
         return sorted(accounts, key=_ready_key)
+
     if sort_mode in ("gemini", "claude"):
-        def _frac_key(it: dict[str, Any]) -> tuple[int, float, str, str]:
+        def _frac_key(it: dict[str, Any]) -> tuple[int, int, int, float, str, str]:
             alias = str(it.get("alias", ""))
+            disabled = 1 if bool(it.get("disabled", False)) else 0
+            if disabled:
+                return (1, 0, 1, 0.0, alias.lower(), alias)
+            paid_rank = (0 if _is_paid_tier(it) else 1) if pro_first else 0
             frac = _quota_group_effective_fraction(it, sort_mode)
             return (
+                0,
+                paid_rank,
                 0 if frac is not None else 1,
                 -(frac if frac is not None else 0.0),
                 alias.lower(),
                 alias,
             )
         return sorted(accounts, key=_frac_key)
+
     raise ValueError(f"Unsupported sort mode: {sort_mode!r}")
 
 
@@ -2501,6 +3879,12 @@ def _format_quota_group_summary(group: dict[str, Any], now: dt.datetime) -> str:
 
 def cmd_quota(args: argparse.Namespace) -> int:
     all_rows = list_saved_accounts()
+    try:
+        hub_info = probe_live_hub()
+        _sync_hub_tier_to_meta(hub_info, saved_rows=all_rows)
+    except Exception:
+        pass
+
     requested = getattr(args, "aliases", None) or []
     if requested:
         selected: list[tuple[str, dict[str, Any], dict[str, Any]]] = []
@@ -2548,6 +3932,7 @@ def cmd_quota(args: argparse.Namespace) -> int:
             reused["from_cache"] = True
             reused["stale"] = False
             reused["token_rotated"] = False
+            reused["groups"] = _ensure_groups_have_pools(reused.get("groups") or [])
             results_by_alias[alias] = reused
         else:
             is_live = bool(active_email) and email.strip().lower() == active_email
@@ -2558,7 +3943,7 @@ def cmd_quota(args: argparse.Namespace) -> int:
         email = str(obj.get("id_token_email", ""))
         fetched_at = dt.datetime.now(dt.timezone.utc).isoformat()
         if is_live:
-            raw = _run_agy_usage_live(obj, timeout=timeout)
+            raw = _run_agy_usage_live(obj, timeout=timeout, alias=alias)
         else:
             raw = _run_agy_usage_isolated(alias, obj, timeout=timeout)
 
@@ -2576,7 +3961,7 @@ def cmd_quota(args: argparse.Namespace) -> int:
                 "needs_login": raw["needs_login"],
                 "token_rotated": False,
                 "rt_hash": token_hash(obj),
-                "groups": prev["groups"],
+                "groups": _ensure_groups_have_pools(prev["groups"]),
             }
         else:
             entry = {
@@ -2591,7 +3976,7 @@ def cmd_quota(args: argparse.Namespace) -> int:
                 "needs_login": bool(raw["needs_login"]),
                 "token_rotated": bool(raw["token_rotated"]),
                 "rt_hash": raw["rt_hash"],
-                "groups": raw["groups"],
+                "groups": _ensure_groups_have_pools(raw["groups"]),
             }
         return alias, entry
 
@@ -2607,22 +3992,49 @@ def cmd_quota(args: argparse.Namespace) -> int:
                     kept["stale"] = True
                     kept["error"] = entry["error"]
                     kept["needs_login"] = entry["needs_login"]
+                    kept["groups"] = _ensure_groups_have_pools(kept.get("groups") or [])
                     cached_accounts[alias] = kept
 
         cache_data["accounts"] = cached_accounts
         _save_quota_cache(cache_data)
 
-    ordered_accounts = [results_by_alias[alias] for alias, _obj, _m in targets]
+    meta_map = load_meta()
+    ordered_accounts: list[dict[str, Any]] = []
+    for alias, _obj, _m in targets:
+        entry = dict(results_by_alias[alias])
+        m_entry = meta_map.get(alias) if isinstance(meta_map.get(alias), dict) else {}
+        tier, tier_label, tier_source = infer_account_tier(m_entry, entry)
+        entry["note"] = str(m_entry.get("note") or "")
+        entry["disabled"] = bool(m_entry.get("disabled", False))
+        entry["tier"] = tier
+        entry["tier_label"] = tier_label
+        entry["tier_source"] = tier_source
+        entry["groups"] = _ensure_groups_have_pools(entry.get("groups") or [])
+        ordered_accounts.append(entry)
+
     ready_only = bool(getattr(args, "ready_only", False))
+    ready_scope = str(getattr(args, "ready_scope", "gemini") or "gemini")
     if ready_only:
-        ordered_accounts = [
-            item
-            for item in ordered_accounts
-            if (item.get("ok") or item.get("stale"))
-            and any(_is_bucket_ready(b) for g in item.get("groups", []) for b in g.get("buckets", []))
-        ]
+        if ready_scope == "any":
+            ordered_accounts = [
+                item
+                for item in ordered_accounts
+                if not item.get("disabled")
+                and (item.get("ok") or item.get("stale"))
+                and any(_is_bucket_ready(b) for g in item.get("groups", []) for b in g.get("buckets", []))
+            ]
+        else:
+            ordered_accounts = [
+                item
+                for item in ordered_accounts
+                if not item.get("disabled")
+                and (item.get("ok") or item.get("stale"))
+                and _is_gemini_ready(item)
+            ]
+
     sort_mode = str(getattr(args, "sort", "name") or "name")
-    ordered_accounts = _sort_quota_accounts(ordered_accounts, sort_mode=sort_mode)
+    pro_first = bool(getattr(args, "pro_first", False))
+    ordered_accounts = _sort_quota_accounts(ordered_accounts, sort_mode=sort_mode, pro_first=pro_first)
 
     report = {
         "version": __version__,
@@ -2644,6 +4056,10 @@ def cmd_quota(args: argparse.Namespace) -> int:
                 if item["ok"] or item.get("stale"):
                     summary = "  ;  ".join(_format_quota_group_summary(g, now) for g in item.get("groups", []))
                     tags: list[str] = []
+                    if item.get("tier_label"):
+                        tags.append(str(item["tier_label"]))
+                    if item.get("disabled"):
+                        tags.append("paused")
                     if item.get("from_cache"):
                         tags.append("cached")
                     if item.get("token_rotated"):
@@ -2655,11 +4071,568 @@ def cmd_quota(args: argparse.Namespace) -> int:
                 else:
                     err = item.get("error") or "unknown error"
                     prefix = "RE-LOGIN" if item.get("needs_login") else "ERROR"
-                    stale_tag = " [stale]" if item.get("stale") else ""
-                    print(f"{alias:20s} {prefix}: {err}{stale_tag}")
+                    tags_err: list[str] = []
+                    if item.get("disabled"):
+                        tags_err.append("paused")
+                    if item.get("stale"):
+                        tags_err.append("stale")
+                    err_suffix = f" [{' '.join(tags_err)}]" if tags_err else ""
+                    print(f"{alias:20s} {prefix}: {err}{err_suffix}")
 
     all_ok = all(bool(item.get("ok")) and not bool(item.get("stale")) for item in ordered_accounts)
     return 0 if all_ok else 1
+
+
+# ---------------------------------------------------------------------------
+# Offline Local Usage & Performance Stats (pure stdlib sqlite3 + protobuf)
+# ---------------------------------------------------------------------------
+
+
+def stats_cache_path() -> Path:
+    cache_root = os.environ.get("XDG_CACHE_HOME")
+    base = Path(cache_root) if cache_root else (Path.home() / ".cache")
+    return base / "agy-acct" / "stats.json"
+
+
+def _pb_read_varint(buf: bytes, pos: int) -> tuple[int, int] | None:
+    n = len(buf)
+    val = 0
+    shift = 0
+    while pos < n and shift <= 63:
+        b = buf[pos]
+        pos += 1
+        val |= (b & 0x7F) << shift
+        if not (b & 0x80):
+            return val, pos
+        shift += 7
+    return None
+
+
+def _pb_parse_fields(buf: bytes) -> list[tuple[int, int, Any]]:
+    """Minimal safe wire-format protobuf parser returning [(field_num, wire_type, value), ...]."""
+    if not isinstance(buf, (bytes, bytearray, memoryview)):
+        return []
+    raw = bytes(buf)
+    n = len(raw)
+    pos = 0
+    fields: list[tuple[int, int, Any]] = []
+    while pos < n:
+        tag_res = _pb_read_varint(raw, pos)
+        if tag_res is None:
+            break
+        tag, pos = tag_res
+        field_num = tag >> 3
+        wire_type = tag & 7
+        if field_num <= 0:
+            break
+        if wire_type == 0:
+            v_res = _pb_read_varint(raw, pos)
+            if v_res is None:
+                break
+            val, pos = v_res
+            fields.append((field_num, 0, val))
+        elif wire_type == 1:
+            if pos + 8 > n:
+                break
+            fields.append((field_num, 1, raw[pos : pos + 8]))
+            pos += 8
+        elif wire_type == 2:
+            ln_res = _pb_read_varint(raw, pos)
+            if ln_res is None:
+                break
+            ln, pos = ln_res
+            if ln < 0 or pos + ln > n:
+                break
+            fields.append((field_num, 2, raw[pos : pos + ln]))
+            pos += ln
+        elif wire_type == 5:
+            if pos + 4 > n:
+                break
+            fields.append((field_num, 5, raw[pos : pos + 4]))
+            pos += 4
+        else:
+            break
+    return fields
+
+
+def _pb_duration_ms(buf: bytes) -> float | None:
+    secs = 0
+    nanos = 0
+    seen = False
+    for fnum, wtype, val in _pb_parse_fields(buf):
+        if wtype == 0 and fnum == 1:
+            secs = int(val)
+            seen = True
+        elif wtype == 0 and fnum == 2:
+            nanos = int(val)
+            seen = True
+    if not seen:
+        return None
+    # Handle signed int64 wrap just in case
+    if secs >= (1 << 63):
+        secs -= 1 << 64
+    if nanos >= (1 << 63):
+        nanos -= 1 << 64
+    total_ms = secs * 1000.0 + nanos / 1_000_000.0
+    if not math.isfinite(total_ms) or total_ms < 0:
+        return None
+    return total_ms
+
+
+def _pb_timestamp_secs(buf: bytes) -> float | None:
+    secs = 0
+    nanos = 0
+    for fnum, wtype, val in _pb_parse_fields(buf):
+        if wtype == 0 and fnum == 1:
+            secs = int(val)
+        elif wtype == 0 and fnum == 2:
+            nanos = int(val)
+    if secs < 1_000_000_000 or secs > 4_102_444_800:
+        return None
+    return float(secs) + float(nanos) / 1_000_000_000.0
+
+
+def _decode_gen_metadata_blob(blob: bytes) -> tuple[str | None, str, int, int, int, float | None, float | None] | None:
+    """Decode one gen_metadata protobuf blob.
+
+    Returns (step_uuid, model, input_tokens, output_tokens, cache_read_tokens, ttft_ms, tok_per_sec)
+    or None if the blob contains no usable token counts.
+    """
+    outer = _pb_parse_fields(blob)
+    if not outer:
+        return None
+
+    step_uuid: str | None = None
+    inner_bytes: bytes | None = None
+    for fnum, wtype, val in outer:
+        if wtype == 2 and fnum == 1 and inner_bytes is None:
+            inner_bytes = val
+        elif wtype == 2 and fnum == 4 and step_uuid is None:
+            try:
+                cand = val.decode("utf-8", errors="ignore").strip()
+                if len(cand) == 36 and cand.count("-") == 4:
+                    step_uuid = cand
+            except Exception:
+                pass
+
+    # Graceful fallback if a DB stores inner generation message directly without outer wrapper
+    inner_fields = _pb_parse_fields(inner_bytes) if inner_bytes is not None else outer
+    if not inner_fields:
+        return None
+
+    usage_bytes: bytes | None = None
+    fallback_usage_wrapper: bytes | None = None
+    model_id = ""
+    model_display = ""
+    ttft_ms: float | None = None
+    streaming_ms: float | None = None
+
+    for fnum, wtype, val in inner_fields:
+        if wtype != 2:
+            continue
+        if fnum == 4 and usage_bytes is None:
+            usage_bytes = val
+        elif fnum == 17 and fallback_usage_wrapper is None:
+            fallback_usage_wrapper = val
+        elif fnum == 19 and not model_id:
+            model_id = val.decode("utf-8", errors="replace").strip()
+        elif fnum == 21 and not model_display:
+            model_display = val.decode("utf-8", errors="replace").strip()
+        elif fnum == 11 and ttft_ms is None:
+            ttft_ms = _pb_duration_ms(val)
+        elif fnum == 12 and streaming_ms is None:
+            streaming_ms = _pb_duration_ms(val)
+
+    if usage_bytes is None and fallback_usage_wrapper is not None:
+        for sf, sw, sv in _pb_parse_fields(fallback_usage_wrapper):
+            if sf == 2 and sw == 2:
+                usage_bytes = sv
+                break
+
+    inp = 0
+    out = 0
+    cache_read = 0
+    if usage_bytes is not None:
+        for uf, uw, uv in _pb_parse_fields(usage_bytes):
+            if uw != 0:
+                continue
+            if uf == 2:
+                inp = int(uv)
+            elif uf == 3:
+                out = int(uv)
+            elif uf == 5:
+                cache_read = int(uv)
+
+    if inp <= 0 and out <= 0 and cache_read <= 0:
+        return None
+
+    model = model_id or model_display or "unknown"
+    tok_per_sec: float | None = None
+    if out > 0:
+        if streaming_ms is not None and streaming_ms >= 50.0:
+            tok_per_sec = out / (streaming_ms / 1000.0)
+        else:
+            total_ms = (ttft_ms or 0.0) + (streaming_ms or 0.0)
+            if total_ms >= 50.0:
+                tok_per_sec = out / (total_ms / 1000.0)
+    if tok_per_sec is not None and (not math.isfinite(tok_per_sec) or tok_per_sec <= 0):
+        tok_per_sec = None
+    if ttft_ms is not None and (not math.isfinite(ttft_ms) or ttft_ms <= 0):
+        ttft_ms = None
+
+    return step_uuid, model, inp, out, cache_read, ttft_ms, tok_per_sec
+
+
+def _is_tool_step_type(step_type: Any) -> bool:
+    if isinstance(step_type, str):
+        low = step_type.strip().lower()
+        return "tool" in low
+    return False
+
+
+def _read_db_records_from_conn(conn: sqlite3.Connection, fallback_ts: float) -> list[list[Any]]:
+    tables = {
+        str(row[0])
+        for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+        if row and row[0]
+    }
+    if "gen_metadata" not in tables:
+        return []
+
+    step_by_uuid: dict[str, tuple[Any, float | None]] = {}
+    step_by_idx: dict[int, tuple[Any, float | None]] = {}
+    if "steps" in tables:
+        try:
+            cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(steps)").fetchall()}
+            sel_idx = "idx" if "idx" in cols else "rowid"
+            sel_st = "step_type" if "step_type" in cols else "NULL"
+            sel_meta = "metadata" if "metadata" in cols else "NULL"
+            for s_idx, s_type, s_meta in conn.execute(f"SELECT {sel_idx}, {sel_st}, {sel_meta} FROM steps"):
+                ts_val: float | None = None
+                s_uuid: str | None = None
+                if isinstance(s_meta, (bytes, bytearray, memoryview)):
+                    for fnum, wtype, val in _pb_parse_fields(bytes(s_meta)):
+                        if fnum == 1 and wtype == 2 and ts_val is None:
+                            ts_val = _pb_timestamp_secs(val)
+                        elif fnum == 12 and wtype == 2 and s_uuid is None:
+                            cand = val.decode("utf-8", errors="ignore").strip()
+                            if len(cand) == 36 and cand.count("-") == 4:
+                                s_uuid = cand
+                if s_uuid:
+                    step_by_uuid[s_uuid] = (s_type, ts_val)
+                if isinstance(s_idx, int):
+                    step_by_idx[s_idx] = (s_type, ts_val)
+        except sqlite3.Error:
+            pass
+
+    gm_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(gen_metadata)").fetchall()}
+    if "data" not in gm_cols:
+        return []
+    gm_idx_col = "idx" if "idx" in gm_cols else "rowid"
+
+    records: list[list[Any]] = []
+    for g_idx, blob in conn.execute(f"SELECT {gm_idx_col}, data FROM gen_metadata"):
+        if not isinstance(blob, (bytes, bytearray, memoryview)):
+            continue
+        decoded = _decode_gen_metadata_blob(bytes(blob))
+        if decoded is None:
+            continue
+        step_uuid, model, inp, out, cache_read, ttft_ms, tok_per_sec = decoded
+        matched_step = step_by_uuid.get(step_uuid) if step_uuid else (
+            step_by_idx.get(g_idx) if isinstance(g_idx, int) else None
+        )
+        rec_ts = fallback_ts
+        if matched_step is not None:
+            s_type, s_ts = matched_step
+            if _is_tool_step_type(s_type):
+                continue
+            if s_ts is not None:
+                rec_ts = s_ts
+        records.append([
+            round(rec_ts, 3),
+            model,
+            inp,
+            out,
+            cache_read,
+            round(ttft_ms, 2) if ttft_ms is not None else None,
+            round(tok_per_sec, 2) if tok_per_sec is not None else None,
+        ])
+    return records
+
+
+def _scan_conversation_db(db_path: Path, wal_size: int, fallback_ts: float) -> list[list[Any]]:
+    """Read a conversation SQLite DB strictly read-only without ever modifying source DB/WAL/SHM."""
+    def _scan_via_temp_copy() -> list[list[Any]]:
+        tmp_dir = tempfile.mkdtemp(prefix="agy-acct-stats-")
+        os.chmod(tmp_dir, 0o700)
+        try:
+            dst_db = Path(tmp_dir) / db_path.name
+            shutil.copyfile(db_path, dst_db)
+            for suffix in ("-wal", "-shm"):
+                src_side = Path(f"{db_path}{suffix}")
+                if src_side.is_file() and not src_side.is_symlink():
+                    try:
+                        shutil.copyfile(src_side, Path(f"{dst_db}{suffix}"))
+                    except OSError:
+                        pass
+            conn = sqlite3.connect(str(dst_db), timeout=2.0)
+            try:
+                conn.execute("PRAGMA query_only = ON")
+                return _read_db_records_from_conn(conn, fallback_ts)
+            finally:
+                conn.close()
+        finally:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+
+    if wal_size > 0:
+        return _scan_via_temp_copy()
+
+    uri = f"file:{urllib.parse.quote(str(db_path))}?mode=ro&immutable=1"
+    try:
+        conn = sqlite3.connect(uri, uri=True, timeout=2.0)
+        try:
+            return _read_db_records_from_conn(conn, fallback_ts)
+        finally:
+            conn.close()
+    except sqlite3.Error:
+        return _scan_via_temp_copy()
+
+
+def _load_stats_cache() -> dict[str, Any]:
+    path = stats_cache_path()
+    if not path.exists():
+        return {"version": 1, "files": {}}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(data, dict) and data.get("version") == 1 and isinstance(data.get("files"), dict):
+            return data
+    except Exception:
+        pass
+    return {"version": 1, "files": {}}
+
+
+def _save_stats_cache(cache: dict[str, Any]) -> None:
+    path = stats_cache_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    os.chmod(path.parent, 0o700)
+    write_secret_json(path, cache)
+
+
+def collect_local_stats(
+    days: str = "7",
+    *,
+    conversations_dir: Path | None = None,
+    now: dt.datetime | None = None,
+) -> dict[str, Any]:
+    """Scan local Antigravity conversation SQLite DBs offline with incremental caching."""
+    days_str = str(days).strip().lower()
+    if days_str not in ("7", "30", "all"):
+        raise ValueError(f"Unsupported --days value: {days!r} (expected 7, 30, or all)")
+
+    ref_now = now or dt.datetime.now(dt.timezone.utc)
+    cutoff_ts: float | None = None if days_str == "all" else (ref_now.timestamp() - int(days_str) * 86400.0)
+    cdir = conversations_dir if conversations_dir is not None else CONVERSATIONS_DIR
+
+    cache = _load_stats_cache()
+    cached_files: dict[str, Any] = dict(cache.get("files") or {})
+    cache_dirty = False
+
+    existing_names: set[str] = set()
+    conversations_scanned = 0
+    generations_count = 0
+    total_input = 0
+    total_output = 0
+    total_cache_read = 0
+    all_ttfts: list[float] = []
+    all_tps: list[float] = []
+    per_model: dict[str, dict[str, Any]] = {}
+
+    if cdir.is_dir():
+        for db_path in sorted(cdir.glob("*.db")):
+            try:
+                if db_path.is_symlink():
+                    continue
+                st = db_path.lstat()
+                if not stat.S_ISREG(st.st_mode):
+                    continue
+            except OSError:
+                continue
+
+            name = db_path.name
+            existing_names.add(name)
+            db_mtime_ns = int(st.st_mtime_ns)
+            db_size = int(st.st_size)
+            wal_path = Path(f"{db_path}-wal")
+            wal_mtime_ns = 0
+            wal_size = 0
+            if wal_path.is_file() and not wal_path.is_symlink():
+                try:
+                    wst = wal_path.lstat()
+                    if stat.S_ISREG(wst.st_mode):
+                        wal_mtime_ns = int(wst.st_mtime_ns)
+                        wal_size = int(wst.st_size)
+                except OSError:
+                    pass
+
+            effective_mtime = max(st.st_mtime, wal_mtime_ns / 1_000_000_000.0 if wal_mtime_ns else 0.0)
+            if cutoff_ts is not None and effective_mtime < cutoff_ts:
+                continue
+
+            fingerprint = [db_mtime_ns, db_size, wal_mtime_ns, wal_size]
+            cached_entry = cached_files.get(name)
+            if (
+                isinstance(cached_entry, dict)
+                and cached_entry.get("key") == fingerprint
+                and isinstance(cached_entry.get("records"), list)
+            ):
+                records = cached_entry["records"]
+            else:
+                try:
+                    records = _scan_conversation_db(db_path, wal_size=wal_size, fallback_ts=effective_mtime)
+                except Exception:
+                    records = []
+                cached_files[name] = {"key": fingerprint, "records": records}
+                cache_dirty = True
+
+            db_in_window = False
+            for rec in records:
+                if not isinstance(rec, list) or len(rec) < 7:
+                    continue
+                rec_ts, model, inp, out, cache_read, ttft_ms, tok_per_sec = rec[:7]
+                if cutoff_ts is not None and float(rec_ts) < cutoff_ts:
+                    continue
+                db_in_window = True
+                generations_count += 1
+                inp_i = int(inp)
+                out_i = int(out)
+                cache_i = int(cache_read)
+                total_input += inp_i
+                total_output += out_i
+                total_cache_read += cache_i
+
+                m_key = str(model or "unknown")
+                m_agg = per_model.get(m_key)
+                if m_agg is None:
+                    m_agg = {
+                        "model": m_key,
+                        "generations": 0,
+                        "input_tokens": 0,
+                        "output_tokens": 0,
+                        "cache_read_tokens": 0,
+                        "ttfts": [],
+                        "tps": [],
+                    }
+                    per_model[m_key] = m_agg
+                m_agg["generations"] += 1
+                m_agg["input_tokens"] += inp_i
+                m_agg["output_tokens"] += out_i
+                m_agg["cache_read_tokens"] += cache_i
+                if isinstance(ttft_ms, (int, float)) and math.isfinite(ttft_ms) and ttft_ms > 0:
+                    all_ttfts.append(float(ttft_ms))
+                    m_agg["ttfts"].append(float(ttft_ms))
+                if isinstance(tok_per_sec, (int, float)) and math.isfinite(tok_per_sec) and tok_per_sec > 0:
+                    all_tps.append(float(tok_per_sec))
+                    m_agg["tps"].append(float(tok_per_sec))
+
+            if db_in_window:
+                conversations_scanned += 1
+
+    # Prune deleted conversation DBs from cache
+    stale_keys = [k for k in cached_files if k not in existing_names]
+    if stale_keys:
+        for k in stale_keys:
+            cached_files.pop(k, None)
+        cache_dirty = True
+
+    if cache_dirty:
+        try:
+            _save_stats_cache({"version": 1, "files": cached_files})
+        except Exception:
+            pass
+
+    cache_denom = total_input + total_cache_read
+    cache_hit_rate = round(total_cache_read / cache_denom, 4) if cache_denom > 0 else None
+    median_ttft_ms = round(statistics.median(all_ttfts), 1) if all_ttfts else None
+    median_tok_per_sec = round(statistics.median(all_tps), 1) if all_tps else None
+
+    models_out: list[dict[str, Any]] = []
+    for m_agg in per_model.values():
+        models_out.append({
+            "model": m_agg["model"],
+            "generations": m_agg["generations"],
+            "input_tokens": m_agg["input_tokens"],
+            "output_tokens": m_agg["output_tokens"],
+            "cache_read_tokens": m_agg["cache_read_tokens"],
+            "median_ttft_ms": round(statistics.median(m_agg["ttfts"]), 1) if m_agg["ttfts"] else None,
+            "median_tok_per_sec": round(statistics.median(m_agg["tps"]), 1) if m_agg["tps"] else None,
+        })
+    models_out.sort(
+        key=lambda row: (
+            -int(row["generations"]),
+            -(int(row["input_tokens"]) + int(row["output_tokens"]) + int(row["cache_read_tokens"])),
+            str(row["model"]).lower(),
+        )
+    )
+
+    return {
+        "version": __version__,
+        "days": days_str,
+        "generated_at": ref_now.isoformat(),
+        "conversations_scanned": conversations_scanned,
+        "generations_count": generations_count,
+        "total_input_tokens": total_input,
+        "total_output_tokens": total_output,
+        "total_cache_read_tokens": total_cache_read,
+        "cache_hit_rate": cache_hit_rate,
+        "median_ttft_ms": median_ttft_ms,
+        "median_tok_per_sec": median_tok_per_sec,
+        "models": models_out,
+    }
+
+
+def _fmt_compact_int(val: int) -> str:
+    if val >= 1_000_000_000:
+        return f"{val / 1_000_000_000:.2f}B"
+    if val >= 1_000_000:
+        return f"{val / 1_000_000:.2f}M"
+    if val >= 1_000:
+        return f"{val / 1_000:.1f}K"
+    return str(val)
+
+
+def cmd_stats(args: argparse.Namespace) -> int:
+    report = collect_local_stats(days=str(getattr(args, "days", "7") or "7"))
+    if getattr(args, "json", False):
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+        return 0
+
+    win_label = "all time" if report["days"] == "all" else f"last {report['days']}d"
+    print(f"Offline Local Stats ({win_label})")
+    print(f"  Conversations : {report['conversations_scanned']}")
+    print(f"  Generations   : {report['generations_count']}")
+    print(
+        f"  Tokens        : input={_fmt_compact_int(report['total_input_tokens'])} "
+        f"output={_fmt_compact_int(report['total_output_tokens'])} "
+        f"cache_read={_fmt_compact_int(report['total_cache_read_tokens'])}"
+    )
+    chr_str = f"{report['cache_hit_rate'] * 100:.1f}%" if report["cache_hit_rate"] is not None else "-"
+    ttft_str = f"{report['median_ttft_ms']:.1f} ms" if report["median_ttft_ms"] is not None else "-"
+    tps_str = f"{report['median_tok_per_sec']:.1f} tok/s" if report["median_tok_per_sec"] is not None else "-"
+    print(f"  Performance   : cache_hit={chr_str}  median_ttft={ttft_str}  median_speed={tps_str}")
+    if report["models"]:
+        print("\n  Models:")
+        print(f"  {'MODEL':34s} {'GENS':>6s} {'INPUT':>9s} {'OUTPUT':>9s} {'CACHE':>9s} {'TTFT':>10s} {'TOK/S':>8s}")
+        for row in report["models"]:
+            mt = f"{row['median_ttft_ms']:.0f}ms" if row["median_ttft_ms"] is not None else "-"
+            ms = f"{row['median_tok_per_sec']:.1f}" if row["median_tok_per_sec"] is not None else "-"
+            print(
+                f"  {row['model'][:34]:34s} {row['generations']:6d} "
+                f"{_fmt_compact_int(row['input_tokens']):>9s} "
+                f"{_fmt_compact_int(row['output_tokens']):>9s} "
+                f"{_fmt_compact_int(row['cache_read_tokens']):>9s} "
+                f"{mt:>10s} {ms:>8s}"
+            )
+    return 0
 
 
 QUICK_GUIDE = """Quick guide (run `agy-acct` with no arguments to show this help):
@@ -2715,8 +4688,9 @@ def build_parser() -> argparse.ArgumentParser:
 
     sp_use = sub.add_parser("use", help="Switch active credential on the current host")
     sp_use.add_argument("account", help="Alias, email, prefix, or substring")
-    sp_use.add_argument("--restart-app", action="store_true", help="macOS: reopen Antigravity.app if safe")
+    sp_use.add_argument("--restart-app", action="store_true", help="macOS: reopen Antigravity.app / shared IDE if safe")
     sp_use.add_argument("--no-stop-ssh-ls", action="store_true", help="Linux: keep existing agy-hub-ssh language_server")
+    sp_use.add_argument("--json", action="store_true", help="Output structured JSON switch/reopen result")
     sp_use.set_defaults(func=cmd_use)
 
     sp_set = sub.add_parser("set", help="Switch accounts across configured hosts (uniform or host=account)")
@@ -2784,17 +4758,49 @@ def build_parser() -> argparse.ArgumentParser:
     sp_quota.add_argument("aliases", nargs="*", help="Optional account aliases/emails (default: all saved accounts)")
     sp_quota.add_argument("--json", action="store_true", help="Output JSON")
     sp_quota.add_argument("--refresh", action="store_true", help="Bypass quota cache and query all accounts fresh")
-    sp_quota.add_argument("--ready-only", action="store_true", help="Show only accounts with at least one Ready (untouched full) bucket")
+    sp_quota.add_argument("--ready-only", action="store_true", help="Show only non-disabled accounts with Ready (untouched full) buckets")
+    sp_quota.add_argument(
+        "--ready-scope",
+        choices=("gemini", "any"),
+        default="gemini",
+        help="Scope for --ready-only: gemini (shared Gemini buckets, default) or any (any group)",
+    )
     sp_quota.add_argument(
         "--sort",
         choices=("name", "cd", "ready", "gemini", "claude"),
         default="name",
         help="Sort accounts by: name (default), cd (Gemini weekly reset soonest), ready (Gemini Ready first), gemini (most Gemini left), claude (most Claude left)",
     )
+    sp_quota.add_argument("--pro-first", action="store_true", dest="pro_first", default=False, help="Rank Paid (Pro/Ultra) accounts ahead of Free/unknown")
+    sp_quota.add_argument("--no-pro-first", action="store_false", dest="pro_first", help="Do not group Paid accounts ahead of Free/unknown")
     sp_quota.add_argument("--max-age", type=int, default=600, help="Cache TTL in seconds (default: 600)")
     sp_quota.add_argument("--jobs", type=int, default=4, help="Max concurrent quota queries (default: 4)")
     sp_quota.add_argument("--timeout", type=int, default=30, help="Per-account query timeout in seconds (default: 30)")
     sp_quota.set_defaults(func=cmd_quota)
+
+    sp_meta = sub.add_parser("meta", help="View or update per-account note, pause/enable state, and tier override")
+    sp_meta.add_argument("alias", help="Account alias or email")
+    sp_meta.add_argument("--note", help="Set account note (pass empty string to clear)")
+    meta_state = sp_meta.add_mutually_exclusive_group()
+    meta_state.add_argument("--disable", action="store_true", help="Mark account as paused/disabled")
+    meta_state.add_argument("--enable", action="store_true", help="Re-enable a paused/disabled account")
+    sp_meta.add_argument("--tier", choices=("auto", "pro", "ultra", "free"), help="Manual tier override (or 'auto' to clear)")
+    sp_meta.add_argument("--json", action="store_true", help="Output JSON")
+    sp_meta.set_defaults(func=cmd_meta)
+
+    sp_cfg_exp = sub.add_parser("config-export", help="Export non-secret host config and account metadata (zero tokens)")
+    sp_cfg_exp.add_argument("--output", help="Destination JSON file path (default: print to stdout)")
+    sp_cfg_exp.set_defaults(func=cmd_config_export)
+
+    sp_cfg_imp = sub.add_parser("config-import", help="Import non-secret host config and account metadata")
+    sp_cfg_imp.add_argument("path", help="Source JSON file path")
+    sp_cfg_imp.add_argument("--json", action="store_true", help="Output JSON")
+    sp_cfg_imp.set_defaults(func=cmd_config_import)
+
+    sp_stats = sub.add_parser("stats", help="Show offline local usage and performance stats from conversation DBs")
+    sp_stats.add_argument("--days", choices=("7", "30", "all"), default="7", help="Time window: 7 (default), 30, or all")
+    sp_stats.add_argument("--json", action="store_true", help="Output JSON")
+    sp_stats.set_defaults(func=cmd_stats)
 
     sub.add_parser("help", aliases=["guide"], help="Show command summary and examples")
     return p
@@ -2813,6 +4819,9 @@ def main() -> int:
         return 0
     try:
         return args.func(args)
+    except LockContentionError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 5
     except KeyError as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1

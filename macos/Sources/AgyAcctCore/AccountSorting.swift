@@ -26,8 +26,8 @@ public enum AccountSortMode: String, CaseIterable, Identifiable, Sendable {
         }
     }
 
-    public static func load(from defaults: UserDefaults = .standard) -> AccountSortMode {
-        guard let raw = defaults.string(forKey: defaultsKey),
+    public static func load(from store: PreferencesStore) -> AccountSortMode {
+        guard let raw = store.string(forKey: defaultsKey),
               let mode = AccountSortMode(rawValue: raw)
         else {
             return .name
@@ -35,14 +35,58 @@ public enum AccountSortMode: String, CaseIterable, Identifiable, Sendable {
         return mode
     }
 
-    public func save(to defaults: UserDefaults = .standard) {
-        defaults.set(rawValue, forKey: Self.defaultsKey)
+    public static func load(from defaults: UserDefaults = .standard) -> AccountSortMode {
+        load(from: UserDefaultsPreferencesStore(defaults))
     }
+
+    public func save(to store: PreferencesStore) {
+        store.set(rawValue, forKey: Self.defaultsKey)
+    }
+
+    public func save(to defaults: UserDefaults = .standard) {
+        save(to: UserDefaultsPreferencesStore(defaults))
+    }
+}
+
+public func effectiveTier(account: AccountItem, quota: AccountQuota?) -> AccountTier {
+    let aTier = account.tier
+    let aSrc = account.tierSource.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    let qTier = quota?.tier ?? .unknown
+    let qSrc = (quota?.tierSource ?? "none").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+
+    // Live AccountItem (list --json) is authoritative for manual overrides and cleared overrides:
+    // a stale cached quota entry with tierSource == "manual" must never override a non-manual AccountItem.
+    if aSrc == "manual" && aTier != .unknown {
+        return aTier
+    }
+    if qSrc == "manual" {
+        return aTier
+    }
+    if aTier != .unknown && qTier != .unknown {
+        if qSrc == "hub" && aSrc != "hub" {
+            return qTier
+        }
+        return aTier
+    }
+    if aTier != .unknown { return aTier }
+    return qTier
+}
+
+public func effectiveTierLabel(account: AccountItem, quota: AccountQuota?) -> String {
+    let tier = effectiveTier(account: account, quota: quota)
+    if !account.tierLabel.isEmpty && account.tier == tier {
+        return account.tierLabel
+    }
+    if let q = quota, !q.tierLabel.isEmpty, q.tier == tier {
+        return q.tierLabel
+    }
+    return tier.displayLabel
 }
 
 private struct GeminiCDSortKey: Comparable {
     let tier: Int
     let resetTimestamp: Double
+    let paidRank: Int
     let negFraction: Double
     let aliasLower: String
     let aliasExact: String
@@ -50,37 +94,97 @@ private struct GeminiCDSortKey: Comparable {
     static func < (lhs: GeminiCDSortKey, rhs: GeminiCDSortKey) -> Bool {
         if lhs.tier != rhs.tier { return lhs.tier < rhs.tier }
         if lhs.resetTimestamp != rhs.resetTimestamp { return lhs.resetTimestamp < rhs.resetTimestamp }
+        if lhs.paidRank != rhs.paidRank { return lhs.paidRank < rhs.paidRank }
         if lhs.negFraction != rhs.negFraction { return lhs.negFraction < rhs.negFraction }
         if lhs.aliasLower != rhs.aliasLower { return lhs.aliasLower < rhs.aliasLower }
         return lhs.aliasExact < rhs.aliasExact
     }
 }
 
-private func geminiCDSortKey(alias: String, quota: AccountQuota?) -> GeminiCDSortKey {
+private func geminiCDSortKey(
+    account: AccountItem,
+    quota: AccountQuota?,
+    proFirst: Bool
+) -> GeminiCDSortKey {
+    let alias = account.alias
     let aliasLower = alias.lowercased()
+    let isPaid = effectiveTier(account: account, quota: quota).isPaid
+    let paidRank = isPaid ? 0 : 1
+
+    if account.disabled {
+        return GeminiCDSortKey(
+            tier: proFirst ? 7 : 5,
+            resetTimestamp: 0,
+            paidRank: 0,
+            negFraction: 0,
+            aliasLower: aliasLower,
+            aliasExact: alias
+        )
+    }
+
+    let errorTier = proFirst ? 6 : 4
     guard let quota, quota.hasUsableQuota,
           let weekly = quota.geminiWeeklyBucket,
           let rf = weekly.remainingFraction,
           rf.isFinite
     else {
-        return GeminiCDSortKey(tier: 4, resetTimestamp: 0, negFraction: 0, aliasLower: aliasLower, aliasExact: alias)
+        return GeminiCDSortKey(
+            tier: errorTier,
+            resetTimestamp: 0,
+            paidRank: 0,
+            negFraction: 0,
+            aliasLower: aliasLower,
+            aliasExact: alias
+        )
     }
 
     if weekly.isReady {
-        return GeminiCDSortKey(tier: 2, resetTimestamp: 0, negFraction: 0, aliasLower: aliasLower, aliasExact: alias)
+        let readyTier = proFirst ? (isPaid ? 2 : 4) : 2
+        return GeminiCDSortKey(
+            tier: readyTier,
+            resetTimestamp: 0,
+            paidRank: proFirst ? paidRank : 0,
+            negFraction: 0,
+            aliasLower: aliasLower,
+            aliasExact: alias
+        )
     }
 
     guard let resetDate = weekly.resetDate,
           let pct = weekly.displayedPercent
     else {
-        return GeminiCDSortKey(tier: 4, resetTimestamp: 0, negFraction: 0, aliasLower: aliasLower, aliasExact: alias)
+        return GeminiCDSortKey(
+            tier: errorTier,
+            resetTimestamp: 0,
+            paidRank: 0,
+            negFraction: 0,
+            aliasLower: aliasLower,
+            aliasExact: alias
+        )
     }
 
     let ts = resetDate.timeIntervalSince1970
     if pct >= 1 {
-        return GeminiCDSortKey(tier: 1, resetTimestamp: ts, negFraction: -rf, aliasLower: aliasLower, aliasExact: alias)
+        let activeTier = proFirst ? (isPaid ? 1 : 3) : 1
+        return GeminiCDSortKey(
+            tier: activeTier,
+            resetTimestamp: ts,
+            paidRank: proFirst ? paidRank : 0,
+            negFraction: -rf,
+            aliasLower: aliasLower,
+            aliasExact: alias
+        )
     }
-    return GeminiCDSortKey(tier: 3, resetTimestamp: ts, negFraction: 0, aliasLower: aliasLower, aliasExact: alias)
+
+    let depletedTier = proFirst ? 5 : 3
+    return GeminiCDSortKey(
+        tier: depletedTier,
+        resetTimestamp: ts,
+        paidRank: proFirst ? paidRank : 0,
+        negFraction: 0,
+        aliasLower: aliasLower,
+        aliasExact: alias
+    )
 }
 
 private func compareAliasAscending(_ lhs: String, _ rhs: String) -> Bool {
@@ -90,11 +194,6 @@ private func compareAliasAscending(_ lhs: String, _ rhs: String) -> Bool {
         return lLow < rLow
     }
     return lhs < rhs
-}
-
-private func groupFraction(quota: AccountQuota?, keyword: String) -> Double? {
-    guard let quota, quota.hasUsableQuota else { return nil }
-    return quota.groups.first { $0.name.lowercased().contains(keyword) }?.effectiveFraction
 }
 
 private func compareOptionalDescending(_ l: Double?, _ r: Double?, lhsAlias: String, rhsAlias: String) -> Bool {
@@ -111,84 +210,146 @@ private func compareOptionalDescending(_ l: Double?, _ r: Double?, lhsAlias: Str
     }
 }
 
+public func matchesSearchQuery(_ account: AccountItem, query: String) -> Bool {
+    let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    guard !trimmed.isEmpty else { return true }
+    if account.alias.lowercased().contains(trimmed) { return true }
+    if account.email.lowercased().contains(trimmed) { return true }
+    if account.note.lowercased().contains(trimmed) { return true }
+    return false
+}
+
 public func sortAccounts(
     _ accounts: [AccountItem],
     quotaByAlias: [String: AccountQuota],
     mode: AccountSortMode,
-    readyOnly: Bool = false
+    readyOnly: Bool = false,
+    proFirst: Bool = true,
+    searchQuery: String = ""
 ) -> [AccountItem] {
-    let base: [AccountItem]
+    var base = accounts
+    if !searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        base = base.filter { matchesSearchQuery($0, query: searchQuery) }
+    }
     if readyOnly {
-        base = accounts.filter { acct in
-            guard let quota = quotaByAlias[acct.alias], quota.hasUsableQuota else { return false }
+        base = base.filter { acct in
+            guard !acct.disabled,
+                  let quota = quotaByAlias[acct.alias],
+                  quota.hasUsableQuota
+            else {
+                return false
+            }
             return quota.isGeminiReady
         }
-    } else {
-        base = accounts
     }
 
     switch mode {
-    case .name:
-        return base.sorted { compareAliasAscending($0.alias, $1.alias) }
     case .geminiCdSoonest:
-        let keyed = base.map { ($0, geminiCDSortKey(alias: $0.alias, quota: quotaByAlias[$0.alias])) }
+        let keyed = base.map { ($0, geminiCDSortKey(account: $0, quota: quotaByAlias[$0.alias], proFirst: proFirst)) }
         return keyed.sorted { $0.1 < $1.1 }.map(\.0)
-    case .geminiReady:
+
+    case .name, .geminiReady, .gemini, .claude:
         return base.sorted { lhs, rhs in
+            if lhs.disabled != rhs.disabled {
+                return !lhs.disabled
+            }
+            if lhs.disabled && rhs.disabled {
+                return compareAliasAscending(lhs.alias, rhs.alias)
+            }
             let lq = quotaByAlias[lhs.alias]
             let rq = quotaByAlias[rhs.alias]
-            let lw = (lq?.hasUsableQuota == true) && (lq?.isGeminiWeeklyReady == true)
-            let rw = (rq?.hasUsableQuota == true) && (rq?.isGeminiWeeklyReady == true)
-            if lw != rw { return lw && !rw }
-            let lr = (lq?.hasUsableQuota == true) && (lq?.isGeminiReady == true)
-            let rr = (rq?.hasUsableQuota == true) && (rq?.isGeminiReady == true)
-            if lr != rr { return lr && !rr }
-            let lFrac = groupFraction(quota: lq, keyword: "gemini")
-            let rFrac = groupFraction(quota: rq, keyword: "gemini")
-            return compareOptionalDescending(lFrac, rFrac, lhsAlias: lhs.alias, rhsAlias: rhs.alias)
-        }
-    case .gemini:
-        return base.sorted { lhs, rhs in
-            let l = groupFraction(quota: quotaByAlias[lhs.alias], keyword: "gemini")
-            let r = groupFraction(quota: quotaByAlias[rhs.alias], keyword: "gemini")
-            return compareOptionalDescending(l, r, lhsAlias: lhs.alias, rhsAlias: rhs.alias)
-        }
-    case .claude:
-        return base.sorted { lhs, rhs in
-            let l = groupFraction(quota: quotaByAlias[lhs.alias], keyword: "claude")
-            let r = groupFraction(quota: quotaByAlias[rhs.alias], keyword: "claude")
-            return compareOptionalDescending(l, r, lhsAlias: lhs.alias, rhsAlias: rhs.alias)
+            if proFirst {
+                let lPaid = effectiveTier(account: lhs, quota: lq).isPaid
+                let rPaid = effectiveTier(account: rhs, quota: rq).isPaid
+                if lPaid != rPaid {
+                    return lPaid && !rPaid
+                }
+            }
+
+            switch mode {
+            case .name:
+                return compareAliasAscending(lhs.alias, rhs.alias)
+            case .geminiReady:
+                let lw = (lq?.hasUsableQuota == true) && (lq?.isGeminiWeeklyReady == true)
+                let rw = (rq?.hasUsableQuota == true) && (rq?.isGeminiWeeklyReady == true)
+                if lw != rw { return lw && !rw }
+                let lr = (lq?.hasUsableQuota == true) && (lq?.isGeminiReady == true)
+                let rr = (rq?.hasUsableQuota == true) && (rq?.isGeminiReady == true)
+                if lr != rr { return lr && !rr }
+                let lFrac = (lq?.hasUsableQuota == true) ? lq?.geminiEffectiveFraction : nil
+                let rFrac = (rq?.hasUsableQuota == true) ? rq?.geminiEffectiveFraction : nil
+                return compareOptionalDescending(lFrac, rFrac, lhsAlias: lhs.alias, rhsAlias: rhs.alias)
+            case .gemini:
+                let l = (lq?.hasUsableQuota == true) ? lq?.geminiEffectiveFraction : nil
+                let r = (rq?.hasUsableQuota == true) ? rq?.geminiEffectiveFraction : nil
+                return compareOptionalDescending(l, r, lhsAlias: lhs.alias, rhsAlias: rhs.alias)
+            case .claude:
+                let l = (lq?.hasUsableQuota == true) ? lq?.claudeEffectiveFraction : nil
+                let r = (rq?.hasUsableQuota == true) ? rq?.claudeEffectiveFraction : nil
+                return compareOptionalDescending(l, r, lhsAlias: lhs.alias, rhsAlias: rhs.alias)
+            case .geminiCdSoonest:
+                return compareAliasAscending(lhs.alias, rhs.alias)
+            }
         }
     }
 }
 
-public func switchMenuLabel(for account: AccountItem, quota: AccountQuota?, now: Date = Date()) -> String {
-    guard let quota, quota.hasUsableQuota, !quota.groups.isEmpty else {
-        return "\(account.alias) (\(account.email))"
+public func switchMenuLabel(
+    for account: AccountItem,
+    quota: AccountQuota?,
+    now: Date = Date(),
+    privacyMode: Bool = false
+) -> String {
+    let tier = effectiveTier(account: account, quota: quota)
+    var prefix = account.alias
+    if let badge = tier.menuBadge {
+        prefix += " \(badge)"
     }
+    if account.disabled {
+        prefix += " [Paused]"
+    }
+
+    let fallbackLabel = privacyMode ? prefix : "\(prefix) (\(account.email))"
+
+    guard let quota, quota.hasUsableQuota, !quota.groups.isEmpty else {
+        return fallbackLabel
+    }
+
     var parts: [String] = []
+    var emittedGemini = false
     for group in quota.groups {
-        guard let frac = group.effectiveFraction else { continue }
+        if group.isDedicatedOnly {
+            continue
+        }
         let isGemini = group.shortName.hasPrefix("Gemini")
-        let shortKey = isGemini ? "G" : (group.shortName.hasPrefix("Claude") ? "C" : String(group.shortName.prefix(1)))
-        if isGemini && group.isFullyReady {
-            parts.append("G 100% (Ready)")
+        if isGemini {
+            if emittedGemini { continue }
+            guard let frac = quota.geminiEffectiveFraction else { continue }
+            emittedGemini = true
+            if quota.isGeminiFullyReady {
+                parts.append("G 100% (Ready)")
+            } else {
+                let clamped = min(max(frac, 0), 1)
+                let pct = Int((clamped * 100).rounded())
+                var token = "G \(pct)%"
+                if let weekly = quota.geminiWeeklyBucket,
+                   !weekly.isReady,
+                   let resetDate = weekly.resetDate
+                {
+                    token += " ↻\(formatCountdown(to: resetDate, now: now))"
+                }
+                parts.append(token)
+            }
         } else {
+            guard let frac = group.effectiveFraction else { continue }
+            let shortKey = group.shortName.hasPrefix("Claude") ? "C" : String(group.shortName.prefix(1))
             let clamped = min(max(frac, 0), 1)
             let pct = Int((clamped * 100).rounded())
-            var token = "\(shortKey) \(pct)%"
-            if isGemini,
-               let weekly = group.weeklyBucket,
-               !weekly.isReady,
-               let resetDate = weekly.resetDate
-            {
-                token += " ↻\(formatCountdown(to: resetDate, now: now))"
-            }
-            parts.append(token)
+            parts.append("\(shortKey) \(pct)%")
         }
     }
     if parts.isEmpty {
-        return "\(account.alias) (\(account.email))"
+        return fallbackLabel
     }
-    return "\(account.alias) · " + parts.joined(separator: " · ")
+    return "\(prefix) · " + parts.joined(separator: " · ")
 }

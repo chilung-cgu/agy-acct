@@ -1,5 +1,52 @@
 import Foundation
 
+// MARK: - Account Tier
+
+public enum AccountTier: String, Codable, Sendable, Equatable, CaseIterable {
+    case ultra = "ultra"
+    case pro = "pro"
+    case free = "free"
+    case unknown = "unknown"
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        let raw = (try? container.decode(String.self))?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+        self = AccountTier(rawValue: raw) ?? .unknown
+    }
+
+    public var isPaid: Bool {
+        self == .ultra || self == .pro
+    }
+
+    public var badgeText: String? {
+        switch self {
+        case .ultra: return "ULTRA"
+        case .pro: return "PRO"
+        case .free: return "FREE"
+        case .unknown: return nil
+        }
+    }
+
+    public var menuBadge: String? {
+        switch self {
+        case .ultra: return "[Ultra]"
+        case .pro: return "[Pro]"
+        case .free, .unknown: return nil
+        }
+    }
+
+    public var displayLabel: String {
+        switch self {
+        case .ultra: return "Ultra"
+        case .pro: return "Pro"
+        case .free: return "Free"
+        case .unknown: return ""
+        }
+    }
+}
+
+// MARK: - Account Item
+
 public struct AccountItem: Sendable, Codable, Equatable, Identifiable {
     public var id: String { alias }
     public let alias: String
@@ -9,6 +56,11 @@ public struct AccountItem: Sendable, Codable, Equatable, Identifiable {
     public let rtHash: String
     public let active: Bool
     public let activeExact: Bool
+    public let note: String
+    public let disabled: Bool
+    public let tier: AccountTier
+    public let tierLabel: String
+    public let tierSource: String
 
     public init(
         alias: String,
@@ -17,7 +69,12 @@ public struct AccountItem: Sendable, Codable, Equatable, Identifiable {
         updatedDisplay: String,
         rtHash: String,
         active: Bool,
-        activeExact: Bool
+        activeExact: Bool,
+        note: String = "",
+        disabled: Bool = false,
+        tier: AccountTier = .unknown,
+        tierLabel: String = "",
+        tierSource: String = "none"
     ) {
         self.alias = alias
         self.email = email
@@ -26,6 +83,11 @@ public struct AccountItem: Sendable, Codable, Equatable, Identifiable {
         self.rtHash = rtHash
         self.active = active
         self.activeExact = activeExact
+        self.note = note
+        self.disabled = disabled
+        self.tier = tier
+        self.tierLabel = tierLabel
+        self.tierSource = tierSource
     }
 
     enum CodingKeys: String, CodingKey {
@@ -36,8 +98,31 @@ public struct AccountItem: Sendable, Codable, Equatable, Identifiable {
         case rtHash = "rt_hash"
         case active
         case activeExact = "active_exact"
+        case note
+        case disabled
+        case tier
+        case tierLabel = "tier_label"
+        case tierSource = "tier_source"
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        alias = try c.decode(String.self, forKey: .alias)
+        email = try c.decodeIfPresent(String.self, forKey: .email) ?? ""
+        updatedAt = try c.decodeIfPresent(String.self, forKey: .updatedAt)
+        updatedDisplay = try c.decodeIfPresent(String.self, forKey: .updatedDisplay) ?? ""
+        rtHash = try c.decodeIfPresent(String.self, forKey: .rtHash) ?? "-"
+        active = try c.decodeIfPresent(Bool.self, forKey: .active) ?? false
+        activeExact = try c.decodeIfPresent(Bool.self, forKey: .activeExact) ?? false
+        note = try c.decodeIfPresent(String.self, forKey: .note) ?? ""
+        disabled = try c.decodeIfPresent(Bool.self, forKey: .disabled) ?? false
+        tier = try c.decodeIfPresent(AccountTier.self, forKey: .tier) ?? .unknown
+        tierLabel = try c.decodeIfPresent(String.self, forKey: .tierLabel) ?? ""
+        tierSource = try c.decodeIfPresent(String.self, forKey: .tierSource) ?? "none"
     }
 }
+
+// MARK: - Host Status & Switch Results
 
 public struct HostStatus: Sendable, Codable, Equatable, Identifiable {
     public var id: String { host }
@@ -58,6 +143,15 @@ public struct HostStatus: Sendable, Codable, Equatable, Identifiable {
     public let app2Runtime: String
     public let app2UiEmail: String?
     public let app2Pids: [Int]
+    public let idePids: [Int]
+    public let ideVersion: String?
+    public let hubPids: [Int]
+    public let liveHubEmail: String?
+    public let liveHubTier: String?
+    public let liveHubTierName: String?
+    public let activeTrajectories: Int
+    public let clientBusy: Bool
+    public let identityConfirmed: Bool
     public let savedAlias: String?
     public let savedRtHash: String?
     public let canUpdateSaved: Bool
@@ -83,6 +177,15 @@ public struct HostStatus: Sendable, Codable, Equatable, Identifiable {
         app2Runtime: String = "",
         app2UiEmail: String? = nil,
         app2Pids: [Int] = [],
+        idePids: [Int] = [],
+        ideVersion: String? = nil,
+        hubPids: [Int] = [],
+        liveHubEmail: String? = nil,
+        liveHubTier: String? = nil,
+        liveHubTierName: String? = nil,
+        activeTrajectories: Int = 0,
+        clientBusy: Bool = false,
+        identityConfirmed: Bool = false,
         savedAlias: String? = nil,
         savedRtHash: String? = nil,
         canUpdateSaved: Bool = false,
@@ -107,6 +210,15 @@ public struct HostStatus: Sendable, Codable, Equatable, Identifiable {
         self.app2Runtime = app2Runtime
         self.app2UiEmail = app2UiEmail
         self.app2Pids = app2Pids
+        self.idePids = idePids
+        self.ideVersion = ideVersion
+        self.hubPids = hubPids
+        self.liveHubEmail = liveHubEmail
+        self.liveHubTier = liveHubTier
+        self.liveHubTierName = liveHubTierName
+        self.activeTrajectories = activeTrajectories
+        self.clientBusy = clientBusy
+        self.identityConfirmed = identityConfirmed
         self.savedAlias = savedAlias
         self.savedRtHash = savedRtHash
         self.canUpdateSaved = canUpdateSaved
@@ -133,6 +245,15 @@ public struct HostStatus: Sendable, Codable, Equatable, Identifiable {
         case app2Runtime = "app2_runtime"
         case app2UiEmail = "app2_ui_email"
         case app2Pids = "app2_pids"
+        case idePids = "ide_pids"
+        case ideVersion = "ide_version"
+        case hubPids = "hub_pids"
+        case liveHubEmail = "live_hub_email"
+        case liveHubTier = "live_hub_tier"
+        case liveHubTierName = "live_hub_tier_name"
+        case activeTrajectories = "active_trajectories"
+        case clientBusy = "client_busy"
+        case identityConfirmed = "identity_confirmed"
         case savedAlias = "saved_alias"
         case savedRtHash = "saved_rt_hash"
         case canUpdateSaved = "can_update_saved"
@@ -159,6 +280,15 @@ public struct HostStatus: Sendable, Codable, Equatable, Identifiable {
         app2Runtime = try c.decodeIfPresent(String.self, forKey: .app2Runtime) ?? ""
         app2UiEmail = try c.decodeIfPresent(String.self, forKey: .app2UiEmail)
         app2Pids = try c.decodeIfPresent([Int].self, forKey: .app2Pids) ?? []
+        idePids = try c.decodeIfPresent([Int].self, forKey: .idePids) ?? []
+        ideVersion = try c.decodeIfPresent(String.self, forKey: .ideVersion)
+        hubPids = try c.decodeIfPresent([Int].self, forKey: .hubPids) ?? []
+        liveHubEmail = try c.decodeIfPresent(String.self, forKey: .liveHubEmail)
+        liveHubTier = try c.decodeIfPresent(String.self, forKey: .liveHubTier)
+        liveHubTierName = try c.decodeIfPresent(String.self, forKey: .liveHubTierName)
+        activeTrajectories = try c.decodeIfPresent(Int.self, forKey: .activeTrajectories) ?? 0
+        clientBusy = try c.decodeIfPresent(Bool.self, forKey: .clientBusy) ?? false
+        identityConfirmed = try c.decodeIfPresent(Bool.self, forKey: .identityConfirmed) ?? false
         savedAlias = try c.decodeIfPresent(String.self, forKey: .savedAlias)
         savedRtHash = try c.decodeIfPresent(String.self, forKey: .savedRtHash)
         canUpdateSaved = try c.decodeIfPresent(Bool.self, forKey: .canUpdateSaved) ?? false
@@ -167,14 +297,54 @@ public struct HostStatus: Sendable, Codable, Equatable, Identifiable {
         stalePreserved = false
     }
 
-    public var needsLocalAppReopen: Bool {
-        guard sshTarget == nil, os == "Darwin", !app2Pids.isEmpty,
-              let ui = app2UiEmail?.lowercased(),
-              let active = activeEmail?.lowercased()
+    public var conciseHubTierLabel: String? {
+        let rawTier = (liveHubTier ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let rawName = (liveHubTierName ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let lowName = rawName.lowercased()
+        if rawTier.contains("ultra") || lowName.contains("ultra") {
+            return "Ultra"
+        }
+        if rawTier.contains("pro") || lowName.contains("pro") {
+            return "Pro"
+        }
+        if rawTier.contains("free") || lowName.contains("free") {
+            return "Free"
+        }
+        if !rawName.isEmpty && rawName.count <= 12 {
+            return rawName
+        }
+        return nil
+    }
+
+    public var hasRunningLocalClient: Bool {
+        sshTarget == nil && os == "Darwin" && (!app2Pids.isEmpty || !idePids.isEmpty || !hubPids.isEmpty)
+    }
+
+    public var effectiveLiveEmail: String? {
+        if let hub = liveHubEmail?.trimmingCharacters(in: .whitespacesAndNewlines), !hub.isEmpty {
+            return hub
+        }
+        if let ui = app2UiEmail?.trimmingCharacters(in: .whitespacesAndNewlines), !ui.isEmpty {
+            return ui
+        }
+        return nil
+    }
+
+    public var hasLiveIdentityMismatch: Bool {
+        guard let active = activeEmail?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+              !active.isEmpty,
+              let live = effectiveLiveEmail?.lowercased()
         else {
             return false
         }
-        return ui != active
+        return live != active
+    }
+
+    public var needsLocalAppReopen: Bool {
+        guard sshTarget == nil, os == "Darwin", (!app2Pids.isEmpty || !idePids.isEmpty) else {
+            return false
+        }
+        return hasLiveIdentityMismatch
     }
 }
 
@@ -185,13 +355,154 @@ public struct SwitchResult: Sendable, Codable, Equatable, Identifiable {
     public let alias: String
     public let email: String
     public let detail: String
+    public let credentialWritten: Bool?
+    public let reopenStatus: String?
+    public let identityConfirmed: Bool?
 
-    public init(host: String, ok: Bool, alias: String, email: String, detail: String) {
+    public init(
+        host: String,
+        ok: Bool,
+        alias: String,
+        email: String,
+        detail: String,
+        credentialWritten: Bool? = nil,
+        reopenStatus: String? = nil,
+        identityConfirmed: Bool? = nil
+    ) {
         self.host = host
         self.ok = ok
         self.alias = alias
         self.email = email
         self.detail = detail
+        self.credentialWritten = credentialWritten
+        self.reopenStatus = reopenStatus
+        self.identityConfirmed = identityConfirmed
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case host
+        case ok
+        case alias
+        case email
+        case detail
+        case credentialWritten = "credential_written"
+        case reopenStatus = "reopen_status"
+        case identityConfirmed = "identity_confirmed"
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        host = try c.decode(String.self, forKey: .host)
+        ok = try c.decodeIfPresent(Bool.self, forKey: .ok) ?? false
+        alias = try c.decodeIfPresent(String.self, forKey: .alias) ?? ""
+        email = try c.decodeIfPresent(String.self, forKey: .email) ?? ""
+        detail = try c.decodeIfPresent(String.self, forKey: .detail) ?? ""
+        credentialWritten = try c.decodeIfPresent(Bool.self, forKey: .credentialWritten)
+        reopenStatus = try c.decodeIfPresent(String.self, forKey: .reopenStatus)
+        identityConfirmed = try c.decodeIfPresent(Bool.self, forKey: .identityConfirmed)
+    }
+}
+
+public struct UseRestartResult: Sendable, Codable, Equatable {
+    public let host: String
+    public let ok: Bool
+    public let alias: String
+    public let email: String
+    public let credentialWritten: Bool
+    public let reopenStatus: String
+    public let identityConfirmed: Bool
+    public let detail: String
+
+    public init(
+        host: String = "local",
+        ok: Bool,
+        alias: String,
+        email: String,
+        credentialWritten: Bool,
+        reopenStatus: String,
+        identityConfirmed: Bool,
+        detail: String
+    ) {
+        self.host = host
+        self.ok = ok
+        self.alias = alias
+        self.email = email
+        self.credentialWritten = credentialWritten
+        self.reopenStatus = reopenStatus
+        self.identityConfirmed = identityConfirmed
+        self.detail = detail
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case host
+        case ok
+        case alias
+        case email
+        case credentialWritten = "credential_written"
+        case reopenStatus = "reopen_status"
+        case identityConfirmed = "identity_confirmed"
+        case detail
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        host = try c.decodeIfPresent(String.self, forKey: .host) ?? "local"
+        ok = try c.decodeIfPresent(Bool.self, forKey: .ok) ?? false
+        alias = try c.decodeIfPresent(String.self, forKey: .alias) ?? ""
+        email = try c.decodeIfPresent(String.self, forKey: .email) ?? ""
+        credentialWritten = try c.decodeIfPresent(Bool.self, forKey: .credentialWritten) ?? false
+        reopenStatus = try c.decodeIfPresent(String.self, forKey: .reopenStatus) ?? "not-requested"
+        identityConfirmed = try c.decodeIfPresent(Bool.self, forKey: .identityConfirmed) ?? false
+        detail = try c.decodeIfPresent(String.self, forKey: .detail) ?? ""
+    }
+}
+
+public struct MetaResult: Sendable, Codable, Equatable {
+    public let alias: String
+    public let note: String
+    public let disabled: Bool
+    public let tier: AccountTier
+    public let tierLabel: String
+    public let tierSource: String
+    public let tierOverride: String?
+
+    public init(
+        alias: String,
+        note: String = "",
+        disabled: Bool = false,
+        tier: AccountTier = .unknown,
+        tierLabel: String = "",
+        tierSource: String = "none",
+        tierOverride: String? = nil
+    ) {
+        self.alias = alias
+        self.note = note
+        self.disabled = disabled
+        self.tier = tier
+        self.tierLabel = tierLabel
+        self.tierSource = tierSource
+        self.tierOverride = tierOverride
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case alias
+        case note
+        case disabled
+        case tier
+        case tierLabel = "tier_label"
+        case tierSource = "tier_source"
+        case tierOverride = "tier_override"
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        alias = try c.decodeIfPresent(String.self, forKey: .alias) ?? ""
+        note = try c.decodeIfPresent(String.self, forKey: .note) ?? ""
+        disabled = try c.decodeIfPresent(Bool.self, forKey: .disabled) ?? false
+        tier = try c.decodeIfPresent(AccountTier.self, forKey: .tier) ?? .unknown
+        tierLabel = try c.decodeIfPresent(String.self, forKey: .tierLabel) ?? ""
+        tierSource = try c.decodeIfPresent(String.self, forKey: .tierSource) ?? "none"
+        tierOverride = try c.decodeIfPresent(String.self, forKey: .tierOverride)
     }
 }
 
@@ -267,6 +578,15 @@ public func mergeHostStatuses(previous: [HostStatus], incoming: [HostStatus]) ->
             app2Runtime: prev.app2Runtime,
             app2UiEmail: prev.app2UiEmail,
             app2Pids: prev.app2Pids,
+            idePids: prev.idePids,
+            ideVersion: prev.ideVersion,
+            hubPids: prev.hubPids,
+            liveHubEmail: prev.liveHubEmail,
+            liveHubTier: prev.liveHubTier,
+            liveHubTierName: prev.liveHubTierName,
+            activeTrajectories: prev.activeTrajectories,
+            clientBusy: prev.clientBusy,
+            identityConfirmed: prev.identityConfirmed,
             savedAlias: prev.savedAlias,
             savedRtHash: prev.savedRtHash,
             canUpdateSaved: prev.canUpdateSaved,
@@ -283,37 +603,45 @@ public struct QuotaBucket: Sendable, Codable, Equatable, Identifiable {
     public let id: String
     public let name: String
     public let window: String
+    public let pool: String
     public let remainingFraction: Double?
     public let resetTime: String?
     public let disabled: Bool
     public let description: String?
+    public let ready: Bool?
 
     public init(
         id: String,
         name: String,
         window: String,
+        pool: String = "",
         remainingFraction: Double? = nil,
         resetTime: String? = nil,
         disabled: Bool = false,
-        description: String? = nil
+        description: String? = nil,
+        ready: Bool? = nil
     ) {
         self.id = id
         self.name = name
         self.window = window
+        self.pool = pool
         self.remainingFraction = remainingFraction
         self.resetTime = resetTime
         self.disabled = disabled
         self.description = description
+        self.ready = ready
     }
 
     enum CodingKeys: String, CodingKey {
         case id
         case name
         case window
+        case pool
         case remainingFraction = "remaining_fraction"
         case resetTime = "reset_time"
         case disabled
         case description
+        case ready
     }
 
     public init(from decoder: Decoder) throws {
@@ -321,10 +649,30 @@ public struct QuotaBucket: Sendable, Codable, Equatable, Identifiable {
         id = try c.decodeIfPresent(String.self, forKey: .id) ?? ""
         name = try c.decodeIfPresent(String.self, forKey: .name) ?? ""
         window = try c.decodeIfPresent(String.self, forKey: .window) ?? ""
+        pool = try c.decodeIfPresent(String.self, forKey: .pool) ?? ""
         remainingFraction = try c.decodeIfPresent(Double.self, forKey: .remainingFraction)
         resetTime = try c.decodeIfPresent(String.self, forKey: .resetTime)
         disabled = try c.decodeIfPresent(Bool.self, forKey: .disabled) ?? false
         description = try c.decodeIfPresent(String.self, forKey: .description)
+        ready = try c.decodeIfPresent(Bool.self, forKey: .ready)
+    }
+
+    /// True if this bucket belongs to a dedicated Gemini pool (e.g. argon/carbon), isolated from shared Gemini sorting & Ready.
+    public var isDedicatedPool: Bool {
+        let p = pool.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if p == "gemini-dedicated" {
+            return true
+        }
+        let lowId = id.lowercased()
+        return lowId.contains("argon") || lowId.contains("carbon")
+    }
+
+    public var dedicatedLabel: String? {
+        guard isDedicatedPool else { return nil }
+        let lowId = id.lowercased()
+        if lowId.contains("argon") { return "Argon" }
+        if lowId.contains("carbon") { return "Carbon" }
+        return "Dedicated"
     }
 
     public var resetDate: Date? {
@@ -348,7 +696,13 @@ public struct QuotaBucket: Sendable, Codable, Equatable, Identifiable {
     }
 
     public var isReady: Bool {
-        guard !disabled, let rf = remainingFraction, rf.isFinite, rf >= 0.9999 else {
+        guard !disabled, let rf = remainingFraction, rf.isFinite else {
+            return false
+        }
+        if let ready {
+            return ready
+        }
+        guard rf >= 0.9999 else {
             return false
         }
         let descEmpty = description?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true
@@ -389,21 +743,34 @@ public struct QuotaGroup: Sendable, Codable, Equatable, Identifiable {
         return name.split(separator: " ").first.map(String.init) ?? name
     }
 
+    public var sharedBuckets: [QuotaBucket] {
+        buckets.filter { !$0.isDedicatedPool }
+    }
+
+    public var dedicatedBuckets: [QuotaBucket] {
+        buckets.filter(\.isDedicatedPool)
+    }
+
+    public var isDedicatedOnly: Bool {
+        !buckets.isEmpty && sharedBuckets.isEmpty
+    }
+
+    /// Effective fraction across non-disabled shared buckets (isolated from dedicated pools).
     public var effectiveFraction: Double? {
-        let fractions = buckets.filter { !$0.disabled }.compactMap(\.remainingFraction).filter(\.isFinite)
+        let fractions = sharedBuckets.filter { !$0.disabled }.compactMap(\.remainingFraction).filter(\.isFinite)
         return fractions.min()
     }
 
     public var weeklyBucket: QuotaBucket? {
-        buckets.first { !$0.disabled && $0.window.lowercased() == "weekly" }
+        sharedBuckets.first { !$0.disabled && $0.window.lowercased() == "weekly" }
     }
 
     public var hasReadyBucket: Bool {
-        buckets.contains { $0.isReady }
+        sharedBuckets.contains { $0.isReady }
     }
 
     public var isFullyReady: Bool {
-        let active = buckets.filter { !$0.disabled }
+        let active = sharedBuckets.filter { !$0.disabled }
         return !active.isEmpty && active.allSatisfy(\.isReady)
     }
 }
@@ -420,6 +787,11 @@ public struct AccountQuota: Sendable, Codable, Equatable, Identifiable {
     public let error: String?
     public let needsLogin: Bool
     public let tokenRotated: Bool
+    public let tier: AccountTier
+    public let tierLabel: String
+    public let tierSource: String
+    public let note: String
+    public let disabled: Bool
     public let groups: [QuotaGroup]
 
     public init(
@@ -433,6 +805,11 @@ public struct AccountQuota: Sendable, Codable, Equatable, Identifiable {
         error: String? = nil,
         needsLogin: Bool = false,
         tokenRotated: Bool = false,
+        tier: AccountTier = .unknown,
+        tierLabel: String = "",
+        tierSource: String = "none",
+        note: String = "",
+        disabled: Bool = false,
         groups: [QuotaGroup] = []
     ) {
         self.alias = alias
@@ -445,6 +822,11 @@ public struct AccountQuota: Sendable, Codable, Equatable, Identifiable {
         self.error = error
         self.needsLogin = needsLogin
         self.tokenRotated = tokenRotated
+        self.tier = tier
+        self.tierLabel = tierLabel
+        self.tierSource = tierSource
+        self.note = note
+        self.disabled = disabled
         self.groups = groups
     }
 
@@ -459,6 +841,11 @@ public struct AccountQuota: Sendable, Codable, Equatable, Identifiable {
         case error
         case needsLogin = "needs_login"
         case tokenRotated = "token_rotated"
+        case tier
+        case tierLabel = "tier_label"
+        case tierSource = "tier_source"
+        case note
+        case disabled
         case groups
     }
 
@@ -474,6 +861,11 @@ public struct AccountQuota: Sendable, Codable, Equatable, Identifiable {
         error = try c.decodeIfPresent(String.self, forKey: .error)
         needsLogin = try c.decodeIfPresent(Bool.self, forKey: .needsLogin) ?? false
         tokenRotated = try c.decodeIfPresent(Bool.self, forKey: .tokenRotated) ?? false
+        tier = try c.decodeIfPresent(AccountTier.self, forKey: .tier) ?? .unknown
+        tierLabel = try c.decodeIfPresent(String.self, forKey: .tierLabel) ?? ""
+        tierSource = try c.decodeIfPresent(String.self, forKey: .tierSource) ?? "none"
+        note = try c.decodeIfPresent(String.self, forKey: .note) ?? ""
+        disabled = try c.decodeIfPresent(Bool.self, forKey: .disabled) ?? false
         groups = try c.decodeIfPresent([QuotaGroup].self, forKey: .groups) ?? []
     }
 
@@ -481,20 +873,105 @@ public struct AccountQuota: Sendable, Codable, Equatable, Identifiable {
         ok || stale
     }
 
+    /// All shared Gemini buckets across all groups, strictly excluding dedicated pools (`gemini-dedicated`, `argon`, `carbon`).
+    public var geminiSharedBuckets: [QuotaBucket] {
+        var result: [QuotaBucket] = []
+        for group in groups {
+            let groupIsGemini = group.name.lowercased().contains("gemini")
+            for bucket in group.buckets {
+                if bucket.isDedicatedPool {
+                    continue
+                }
+                let p = bucket.pool.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                if p == "gemini-shared" {
+                    result.append(bucket)
+                } else if p == "claude-gpt" {
+                    continue
+                } else if groupIsGemini {
+                    result.append(bucket)
+                }
+            }
+        }
+        return result
+    }
+
+    public var claudeBuckets: [QuotaBucket] {
+        var result: [QuotaBucket] = []
+        for group in groups {
+            let groupIsClaude = group.name.lowercased().contains("claude")
+            for bucket in group.buckets {
+                let p = bucket.pool.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                if p == "claude-gpt" {
+                    result.append(bucket)
+                } else if p.isEmpty && groupIsClaude {
+                    result.append(bucket)
+                }
+            }
+        }
+        return result
+    }
+
     public var geminiGroup: QuotaGroup? {
-        groups.first { $0.name.lowercased().contains("gemini") }
+        if let withShared = groups.first(where: { group in
+            group.buckets.contains { b in
+                !b.isDedicatedPool && (b.pool.lowercased() == "gemini-shared" || (b.pool.isEmpty && group.name.lowercased().contains("gemini")))
+            }
+        }) {
+            return withShared
+        }
+        return groups.first { $0.name.lowercased().contains("gemini") && !$0.isDedicatedOnly }
     }
 
     public var geminiWeeklyBucket: QuotaBucket? {
-        geminiGroup?.weeklyBucket
+        geminiSharedBuckets.first { !$0.disabled && $0.window.lowercased() == "weekly" }
+    }
+
+    public var geminiEffectiveFraction: Double? {
+        geminiSharedBuckets.filter { !$0.disabled }.compactMap(\.remainingFraction).filter(\.isFinite).min()
+    }
+
+    public var claudeEffectiveFraction: Double? {
+        claudeBuckets.filter { !$0.disabled }.compactMap(\.remainingFraction).filter(\.isFinite).min()
     }
 
     public var isGeminiReady: Bool {
-        geminiGroup?.hasReadyBucket ?? false
+        geminiSharedBuckets.contains { $0.isReady }
     }
 
     public var isGeminiWeeklyReady: Bool {
-        geminiGroup?.buckets.contains { $0.window.lowercased() == "weekly" && $0.isReady } ?? false
+        geminiSharedBuckets.contains { $0.window.lowercased() == "weekly" && $0.isReady }
+    }
+
+    public var isGeminiFullyReady: Bool {
+        let active = geminiSharedBuckets.filter { !$0.disabled }
+        return !active.isEmpty && active.allSatisfy(\.isReady)
+    }
+
+    public func reconcilingMetadata(
+        tier: AccountTier,
+        tierLabel: String,
+        tierSource: String,
+        note: String,
+        disabled: Bool
+    ) -> AccountQuota {
+        AccountQuota(
+            alias: alias,
+            email: email,
+            ok: ok,
+            source: source,
+            fetchedAt: fetchedAt,
+            fromCache: fromCache,
+            stale: stale,
+            error: error,
+            needsLogin: needsLogin,
+            tokenRotated: tokenRotated,
+            tier: tier,
+            tierLabel: tierLabel,
+            tierSource: tierSource,
+            note: note,
+            disabled: disabled,
+            groups: groups
+        )
     }
 }
 
@@ -523,6 +1000,241 @@ public struct QuotaReport: Sendable, Codable, Equatable {
     }
 }
 
+// MARK: - Local Offline Usage Stats
+
+public enum StatsWindow: String, CaseIterable, Identifiable, Sendable {
+    case sevenDays = "7"
+    case thirtyDays = "30"
+    case all = "all"
+
+    public var id: String { rawValue }
+    public var cliValue: String { rawValue }
+}
+
+public struct ModelStatsRow: Sendable, Codable, Equatable, Identifiable {
+    public var id: String { model }
+    public let model: String
+    public let generations: Int
+    public let inputTokens: Int
+    public let outputTokens: Int
+    public let cacheReadTokens: Int
+    public let medianTtftMs: Double?
+    public let medianTokPerSec: Double?
+
+    public init(
+        model: String,
+        generations: Int = 0,
+        inputTokens: Int = 0,
+        outputTokens: Int = 0,
+        cacheReadTokens: Int = 0,
+        medianTtftMs: Double? = nil,
+        medianTokPerSec: Double? = nil
+    ) {
+        self.model = model
+        self.generations = generations
+        self.inputTokens = inputTokens
+        self.outputTokens = outputTokens
+        self.cacheReadTokens = cacheReadTokens
+        self.medianTtftMs = medianTtftMs
+        self.medianTokPerSec = medianTokPerSec
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case model
+        case generations
+        case inputTokens = "input_tokens"
+        case outputTokens = "output_tokens"
+        case cacheReadTokens = "cache_read_tokens"
+        case medianTtftMs = "median_ttft_ms"
+        case medianTokPerSec = "median_tok_per_sec"
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        model = try c.decodeIfPresent(String.self, forKey: .model) ?? "unknown"
+        generations = try c.decodeIfPresent(Int.self, forKey: .generations) ?? 0
+        inputTokens = try c.decodeIfPresent(Int.self, forKey: .inputTokens) ?? 0
+        outputTokens = try c.decodeIfPresent(Int.self, forKey: .outputTokens) ?? 0
+        cacheReadTokens = try c.decodeIfPresent(Int.self, forKey: .cacheReadTokens) ?? 0
+        medianTtftMs = try c.decodeIfPresent(Double.self, forKey: .medianTtftMs)
+        medianTokPerSec = try c.decodeIfPresent(Double.self, forKey: .medianTokPerSec)
+    }
+
+    public var totalTokens: Int {
+        inputTokens + outputTokens + cacheReadTokens
+    }
+}
+
+public struct LocalStatsReport: Sendable, Codable, Equatable {
+    public let version: String
+    public let days: String
+    public let generatedAt: String
+    public let conversationsScanned: Int
+    public let generationsCount: Int
+    public let totalInputTokens: Int
+    public let totalOutputTokens: Int
+    public let totalCacheReadTokens: Int
+    public let cacheHitRate: Double?
+    public let medianTtftMs: Double?
+    public let medianTokPerSec: Double?
+    public let models: [ModelStatsRow]
+
+    public init(
+        version: String = "",
+        days: String = "7",
+        generatedAt: String = "",
+        conversationsScanned: Int = 0,
+        generationsCount: Int = 0,
+        totalInputTokens: Int = 0,
+        totalOutputTokens: Int = 0,
+        totalCacheReadTokens: Int = 0,
+        cacheHitRate: Double? = nil,
+        medianTtftMs: Double? = nil,
+        medianTokPerSec: Double? = nil,
+        models: [ModelStatsRow] = []
+    ) {
+        self.version = version
+        self.days = days
+        self.generatedAt = generatedAt
+        self.conversationsScanned = conversationsScanned
+        self.generationsCount = generationsCount
+        self.totalInputTokens = totalInputTokens
+        self.totalOutputTokens = totalOutputTokens
+        self.totalCacheReadTokens = totalCacheReadTokens
+        self.cacheHitRate = cacheHitRate
+        self.medianTtftMs = medianTtftMs
+        self.medianTokPerSec = medianTokPerSec
+        self.models = models
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case version
+        case days
+        case generatedAt = "generated_at"
+        case conversationsScanned = "conversations_scanned"
+        case generationsCount = "generations_count"
+        case totalInputTokens = "total_input_tokens"
+        case totalOutputTokens = "total_output_tokens"
+        case totalCacheReadTokens = "total_cache_read_tokens"
+        case cacheHitRate = "cache_hit_rate"
+        case medianTtftMs = "median_ttft_ms"
+        case medianTokPerSec = "median_tok_per_sec"
+        case models
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        version = try c.decodeIfPresent(String.self, forKey: .version) ?? ""
+        if let strDays = try? c.decodeIfPresent(String.self, forKey: .days) {
+            days = strDays
+        } else if let intDays = try? c.decodeIfPresent(Int.self, forKey: .days) {
+            days = String(intDays)
+        } else {
+            days = "all"
+        }
+        generatedAt = try c.decodeIfPresent(String.self, forKey: .generatedAt) ?? ""
+        conversationsScanned = try c.decodeIfPresent(Int.self, forKey: .conversationsScanned) ?? 0
+        generationsCount = try c.decodeIfPresent(Int.self, forKey: .generationsCount) ?? 0
+        totalInputTokens = try c.decodeIfPresent(Int.self, forKey: .totalInputTokens) ?? 0
+        totalOutputTokens = try c.decodeIfPresent(Int.self, forKey: .totalOutputTokens) ?? 0
+        totalCacheReadTokens = try c.decodeIfPresent(Int.self, forKey: .totalCacheReadTokens) ?? 0
+        cacheHitRate = try c.decodeIfPresent(Double.self, forKey: .cacheHitRate)
+        medianTtftMs = try c.decodeIfPresent(Double.self, forKey: .medianTtftMs)
+        medianTokPerSec = try c.decodeIfPresent(Double.self, forKey: .medianTokPerSec)
+        models = try c.decodeIfPresent([ModelStatsRow].self, forKey: .models) ?? []
+    }
+
+    public var totalTokens: Int {
+        totalInputTokens + totalOutputTokens + totalCacheReadTokens
+    }
+
+    /// Returns cache hit percentage (0...100), normalizing 0...1 ratio values from CLI.
+    public var cacheHitPercent: Double? {
+        guard let rate = cacheHitRate, rate.isFinite, rate >= 0 else { return nil }
+        if rate <= 1.0 {
+            return rate * 100.0
+        }
+        return min(rate, 100.0)
+    }
+}
+
+// MARK: - Group Summary & Formatting Helpers
+
+public struct AccountGroupSummary: Sendable, Equatable {
+    public let ultraCount: Int
+    public let proCount: Int
+    public let freeCount: Int
+    public let readyCount: Int
+    public let pausedCount: Int
+    public let avgWeeklyPercent: Int?
+
+    public init(
+        ultraCount: Int,
+        proCount: Int,
+        freeCount: Int,
+        readyCount: Int,
+        pausedCount: Int,
+        avgWeeklyPercent: Int?
+    ) {
+        self.ultraCount = ultraCount
+        self.proCount = proCount
+        self.freeCount = freeCount
+        self.readyCount = readyCount
+        self.pausedCount = pausedCount
+        self.avgWeeklyPercent = avgWeeklyPercent
+    }
+}
+
+public func computeAccountGroupSummary(
+    accounts: [AccountItem],
+    quotaByAlias: [String: AccountQuota]
+) -> AccountGroupSummary {
+    var ultra = 0
+    var pro = 0
+    var free = 0
+    var ready = 0
+    var paused = 0
+    var weeklyFractions: [Double] = []
+
+    for acct in accounts {
+        let q = quotaByAlias[acct.alias]
+        let tier = effectiveTier(account: acct, quota: q)
+        if acct.disabled {
+            paused += 1
+        }
+        switch tier {
+        case .ultra: ultra += 1
+        case .pro: pro += 1
+        case .free, .unknown: free += 1
+        }
+        if !acct.disabled, let q, q.hasUsableQuota {
+            if q.isGeminiReady {
+                ready += 1
+            }
+            if let wf = q.geminiWeeklyBucket?.remainingFraction, wf.isFinite {
+                weeklyFractions.append(min(max(wf, 0), 1))
+            }
+        }
+    }
+
+    let avgWeekly: Int?
+    if weeklyFractions.isEmpty {
+        avgWeekly = nil
+    } else {
+        let mean = weeklyFractions.reduce(0, +) / Double(weeklyFractions.count)
+        avgWeekly = Int((mean * 100.0).rounded())
+    }
+
+    return AccountGroupSummary(
+        ultraCount: ultra,
+        proCount: pro,
+        freeCount: free,
+        readyCount: ready,
+        pausedCount: paused,
+        avgWeeklyPercent: avgWeekly
+    )
+}
+
 public func formatCountdown(to target: Date, now: Date = Date()) -> String {
     let seconds = Int(target.timeIntervalSince(now))
     if seconds <= 0 {
@@ -540,4 +1252,27 @@ public func formatCountdown(to target: Date, now: Date = Date()) -> String {
         return "\(hours)h \(minutes)m"
     }
     return "\(minutes)m"
+}
+
+public func formatCompactTokenCount(_ count: Int) -> String {
+    let absVal = Double(abs(count))
+    let sign = count < 0 ? "-" : ""
+    if absVal >= 1_000_000_000 {
+        return String(format: "%@%.2fB", sign, absVal / 1_000_000_000)
+    }
+    if absVal >= 1_000_000 {
+        return String(format: "%@%.2fM", sign, absVal / 1_000_000)
+    }
+    if absVal >= 1_000 {
+        return String(format: "%@%.1fK", sign, absVal / 1_000)
+    }
+    return "\(count)"
+}
+
+public func formatDurationMs(_ ms: Double) -> String {
+    guard ms.isFinite, ms >= 0 else { return "–" }
+    if ms >= 1000 {
+        return String(format: "%.2f s", ms / 1000.0)
+    }
+    return "\(Int(ms.rounded())) ms"
 }

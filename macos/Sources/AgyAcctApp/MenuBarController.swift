@@ -37,18 +37,28 @@ final class GlassPanel: NSPanel {
 
 @MainActor
 final class MenuBarController: NSObject {
+    static let defaultPanelSize = NSSize(width: 432, height: 640)
+
     private let statusItem: NSStatusItem
     private let panel: GlassPanel
     private let state: AppState
+    private let filePoller: FileChangePoller
     private var globalMonitor: Any?
     private var localMonitor: Any?
+    private var suspendAutoCloseCount: Int = 0
 
-    private let panelSize = NSSize(width: 396, height: 600)
+    private let panelSize = MenuBarController.defaultPanelSize
 
     init(state: AppState) {
         self.state = state
         self.statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         self.panel = GlassPanel(contentRect: NSRect(origin: .zero, size: panelSize))
+        self.filePoller = FileChangePoller(intervalSeconds: 2.0) { [weak state] changed in
+            guard let state else { return }
+            Task {
+                await state.handleWatchedChanges(changed)
+            }
+        }
         super.init()
 
         if let button = statusItem.button {
@@ -63,8 +73,15 @@ final class MenuBarController: NSObject {
         let rootView = PopoverRootView(
             state: state,
             form: PopoverFormModel(),
+            launchAtLogin: LaunchAtLoginController(),
             onClose: { [weak self] in self?.closePanel() },
-            onQuit: { NSApp.terminate(nil) }
+            onQuit: { NSApp.terminate(nil) },
+            onModalWillBegin: { [weak self] in self?.suspendAutoCloseCount += 1 },
+            onModalDidEnd: { [weak self] in
+                guard let self else { return }
+                self.suspendAutoCloseCount = max(0, self.suspendAutoCloseCount - 1)
+                self.panel.makeKeyAndOrderFront(nil)
+            }
         )
         let hosting = NSHostingView(rootView: rootView)
         hosting.frame = NSRect(origin: .zero, size: panelSize)
@@ -85,6 +102,7 @@ final class MenuBarController: NSObject {
         positionPanelBelowStatusItem()
         panel.makeKeyAndOrderFront(nil)
         installEventMonitors()
+        filePoller.start()
         Task {
             await state.refreshAll()
         }
@@ -97,8 +115,13 @@ final class MenuBarController: NSObject {
     }
 
     func closePanel() {
+        filePoller.stop()
         removeEventMonitors()
         panel.orderOut(nil)
+    }
+
+    private func shouldIgnoreAutoClose() -> Bool {
+        suspendAutoCloseCount > 0 || NSApp.modalWindow != nil
     }
 
     private func positionPanelBelowStatusItem() {
@@ -129,13 +152,14 @@ final class MenuBarController: NSObject {
         removeEventMonitors()
         globalMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
             Task { @MainActor [weak self] in
-                self?.closePanel()
+                guard let self, !self.shouldIgnoreAutoClose() else { return }
+                self.closePanel()
             }
         }
         localMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] event in
             let winNum = event.windowNumber
             MainActor.assumeIsolated {
-                guard let self else { return }
+                guard let self, !self.shouldIgnoreAutoClose() else { return }
                 if winNum != self.panel.windowNumber && winNum != self.statusItem.button?.window?.windowNumber {
                     self.closePanel()
                 }
