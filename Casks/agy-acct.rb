@@ -1,6 +1,6 @@
 cask "agy-acct" do
-  version "0.3.2"
-  sha256 "7fd7c37ebc9cff59402c38a29ae907b1a3685a258dc76cd4b139f420710d6079"
+  version "0.3.3"
+  sha256 "4f590218ee1814fb6e052107849a4de18b47f7dbf88786beb2e01436ebbc0115"
 
   url "https://github.com/chilung-cgu/agy-acct/releases/download/v#{version}/AgyAcct-v#{version}-macos-universal.zip"
   name "AgyAcct"
