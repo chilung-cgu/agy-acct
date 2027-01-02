@@ -53,7 +53,64 @@ from pathlib import Path
 from typing import Any
 from xml.sax.saxutils import escape as xml_escape
 
-__version__ = "0.3.2"
+__version__ = "0.3.3"
+
+_ACTIVE_CHILDREN_LOCK = threading.Lock()
+_ACTIVE_CHILDREN: dict[int, tuple[subprocess.Popen[Any], bool]] = {}
+
+
+def _register_child_proc(proc: subprocess.Popen[Any], *, is_pgroup: bool = False) -> None:
+    if proc.pid:
+        with _ACTIVE_CHILDREN_LOCK:
+            _ACTIVE_CHILDREN[proc.pid] = (proc, is_pgroup)
+
+
+def _unregister_child_proc(proc: subprocess.Popen[Any]) -> None:
+    if proc.pid:
+        with _ACTIVE_CHILDREN_LOCK:
+            _ACTIVE_CHILDREN.pop(proc.pid, None)
+
+
+def _terminate_tracked_children() -> None:
+    with _ACTIVE_CHILDREN_LOCK:
+        items = list(_ACTIVE_CHILDREN.values())
+        _ACTIVE_CHILDREN.clear()
+    for proc, is_pgroup in items:
+        if proc.poll() is not None:
+            continue
+        try:
+            if is_pgroup:
+                os.killpg(proc.pid, signal.SIGTERM)
+            else:
+                proc.terminate()
+        except (ProcessLookupError, OSError):
+            continue
+    deadline = time.monotonic() + 0.3
+    for proc, is_pgroup in items:
+        if proc.poll() is not None:
+            continue
+        remaining = max(0.0, deadline - time.monotonic())
+        try:
+            proc.wait(timeout=remaining)
+        except subprocess.TimeoutExpired:
+            try:
+                if is_pgroup:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                else:
+                    proc.kill()
+            except (ProcessLookupError, OSError):
+                pass
+            try:
+                proc.wait(timeout=0.1)
+            except Exception:
+                pass
+        except Exception:
+            pass
+
+
+def _handle_sigterm(_signum: int, _frame: Any) -> None:
+    _terminate_tracked_children()
+    raise SystemExit(143)
 
 ACCOUNTS_DIR = Path.home() / ".gemini" / "antigravity-cli" / "accounts"
 META_FILE = ACCOUNTS_DIR / ".meta.json"
@@ -2017,7 +2074,19 @@ def collect_status_data() -> dict[str, Any]:
         _compare_token_pair("antigravity-oauth-token", tf, "jetski-standalone-oauth-token", app2_tf, warnings, notes)
         ls_list = find_linux_ssh_ls()
         app_pids = [pid for pid, _ in ls_list]
+        if live_hub_email and active_email and str(live_hub_email).lower() != str(active_email).lower():
+            notes.append(
+                f"Live Antigravity Hub is signed in as {live_hub_email}; "
+                f"restart hub to switch to {active_email}"
+            )
+        if client_busy:
+            if active_trajectories > 0:
+                notes.append(f"Live Hub has {active_trajectories} active running trajectory(ies).")
+            elif hub_info.get("rpc_unreachable"):
+                notes.append("Live Hub RPC is unreachable (fail-closed).")
         app2_runtime = f"ssh_ls_pids={app_pids}" if app_pids else "ssh_ls=not running"
+        if hub_pids:
+            app2_runtime += f"; hub_pids={hub_pids}"
 
     saved_alias: str | None = None
     saved_rt_hash: str | None = None
@@ -2053,6 +2122,7 @@ def collect_status_data() -> dict[str, Any]:
         "host": host,
         "hostname": hostname_short,
         "os": platform.system(),
+        "cli_version": __version__,
         "active_email": active_email,
         "rt_hash": active_hash,
         "kc_email": (kc or {}).get("id_token_email") if is_macos() else None,
@@ -2083,7 +2153,9 @@ def collect_status_data() -> dict[str, Any]:
 
 
 def _print_status_block(data: dict[str, Any]) -> None:
-    print(f"Host        : {data.get('host')} (hostname={data.get('hostname')})")
+    cli_ver = data.get("cli_version")
+    ver_suffix = f", cli=v{cli_ver}" if cli_ver else ""
+    print(f"Host        : {data.get('host')} (hostname={data.get('hostname')}{ver_suffix})")
     print(f"Active Cred : {data.get('active_email') or '(signed out)'} (rt_hash={data.get('rt_hash')})")
     if data.get("os") == "Darwin":
         kc_str = f"ERROR: {data['kc_error']}" if data.get("kc_error") else f"{data.get('kc_email') or '(none)'} (rt_hash={data.get('kc_hash')})"
@@ -2576,21 +2648,40 @@ finally:
 
 def ssh_run(host: str, remote_cmd: str, stdin_text: str | None = None, timeout: int = 25) -> subprocess.CompletedProcess[str]:
     target = ssh_target_for(validate_host_token(host))
-    return subprocess.run(
-        [
-            "ssh",
-            "-o",
-            "BatchMode=yes",
-            "-o",
-            "ConnectTimeout=5",
-            target,
-            remote_cmd,
-        ],
-        input=stdin_text,
+    argv = [
+        "ssh",
+        "-o",
+        "BatchMode=yes",
+        "-o",
+        "ConnectTimeout=5",
+        "-o",
+        "ServerAliveInterval=5",
+        "-o",
+        "ServerAliveCountMax=2",
+        target,
+        remote_cmd,
+    ]
+    proc = subprocess.Popen(
+        argv,
+        stdin=subprocess.PIPE if stdin_text is not None else subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
         text=True,
-        capture_output=True,
-        timeout=timeout,
+        start_new_session=True,
     )
+    _register_child_proc(proc, is_pgroup=True)
+    try:
+        stdout, stderr = proc.communicate(input=stdin_text, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except (ProcessLookupError, OSError):
+            pass
+        stdout, stderr = proc.communicate()
+        raise subprocess.TimeoutExpired(argv, timeout, output=stdout, stderr=stderr) from None
+    finally:
+        _unregister_child_proc(proc)
+    return subprocess.CompletedProcess(argv, proc.returncode, stdout, stderr)
 
 
 def _remote_py_exec(host: str, script: str, payload: dict[str, Any], timeout: int = 25) -> str:
@@ -2844,6 +2935,7 @@ print(json.dumps({"host": rcfg["self_host"], "os": platform.system(), "detail": 
 
 def cmd_sync(args: argparse.Namespace) -> int:
     me = self_host()
+    cfg = load_config()
     hosts = [h for h in load_hosts(args.hosts) if h != me]
     if not hosts:
         print("No remote hosts configured. Use `agy-acct init` or `agy-acct hosts add` to add remote hosts.")
@@ -2856,21 +2948,58 @@ def cmd_sync(args: argparse.Namespace) -> int:
         print("No saved accounts to sync (pass --script-only to update remote script only).", file=sys.stderr)
         return 1
 
+    remote_cache = _load_remote_stats_cache()
+    cached_mids: dict[str, str] = {
+        str(k): str(v)
+        for k, v in (remote_cache.get("host_machine_ids") or {}).items()
+        if isinstance(k, str) and isinstance(v, str) and v.strip()
+    }
+    groups = _group_remote_hosts_for_stats(hosts, cached_mids=cached_mids, cfg=cfg)
+    force_flag = bool(args.force)
+
+    def _sync_group(group: list[str]) -> tuple[bool, list[str], list[str]]:
+        out_lines: list[str] = []
+        err_lines: list[str] = []
+        last_err = ""
+        for idx, host in enumerate(group):
+            try:
+                step_lines = [f"=== Syncing to {host} ({ssh_target_for(host, cfg=cfg)}) ==="]
+                if with_script:
+                    dep = deploy_script_to_host(host)
+                    step_lines.append(f"[{host}] Script: {dep}")
+                if not script_only:
+                    synced, up_to_date, kept_newer, _ = sync_accounts_to_host(host, rows, force=force_flag)
+                    step_lines.append(f"[{host}] Accounts: updated {synced}, up-to-date {up_to_date}, kept newer {kept_newer}.")
+                skipped = [h for h in group if h != host]
+                if skipped:
+                    step_lines.append(f"[{host}] Deduplicated alias(es) on same host: {', '.join(skipped)}")
+                out_lines.extend(step_lines)
+                return True, out_lines, err_lines
+            except Exception as exc:
+                last_err = str(exc).strip() or "unknown error"
+                if idx + 1 < len(group):
+                    out_lines.append(f"[{host}] Reachability/sync failed ({last_err}); failing over to {group[idx + 1]}...")
+                else:
+                    err_lines.append(f"[{host}] FAIL: {last_err}")
+        return False, out_lines, err_lines
+
+    group_results: dict[int, tuple[bool, list[str], list[str]]] = {}
+    if len(groups) == 1:
+        group_results[0] = _sync_group(groups[0])
+    else:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, len(groups))) as pool:
+            futs = {pool.submit(_sync_group, grp): idx for idx, grp in enumerate(groups)}
+            for fut, idx in futs.items():
+                group_results[idx] = fut.result()
+
     failed = 0
-    for host in hosts:
-        print(f"=== Syncing to {host} ({ssh_target_for(host)}) ===")
-        try:
-            probe = ssh_run(host, "true", timeout=8)
-            if probe.returncode != 0:
-                raise RuntimeError((probe.stderr or probe.stdout).strip())
-            if with_script:
-                dep = deploy_script_to_host(host)
-                print(f"[{host}] Script: {dep}")
-            if not script_only:
-                synced, up_to_date, kept_newer, _ = sync_accounts_to_host(host, rows, force=bool(args.force))
-                print(f"[{host}] Accounts: updated {synced}, up-to-date {up_to_date}, kept newer {kept_newer}.")
-        except Exception as exc:
-            print(f"[{host}] FAIL: {exc}", file=sys.stderr)
+    for idx in range(len(groups)):
+        ok, out_lines, err_lines = group_results[idx]
+        for line in out_lines:
+            print(line)
+        for line in err_lines:
+            print(line, file=sys.stderr)
+        if not ok:
             failed += 1
     return 1 if failed else 0
 
@@ -2892,68 +3021,172 @@ def _switch_targets(
     as_json: bool = False,
 ) -> int:
     me = self_host()
+    cfg = load_config()
     if not as_json:
         print("Switch plan:")
         for host, (alias, obj, _) in targets:
-            mark = " (this host)" if host == me else f" (ssh {ssh_target_for(host)})"
+            mark = " (this host)" if host == me else f" (ssh {ssh_target_for(host, cfg=cfg)})"
             print(f"  - {host:12s}{mark:18s} -> {alias} ({obj.get('id_token_email', '')})")
         print("")
 
-    results: list[dict[str, Any]] = []
     remote_flags = _build_remote_use_flags(
         restart_app=restart_app,
         stop_ssh_ls=stop_ssh_ls,
     )
 
-    for host, (alias, obj, meta_entry) in targets:
-        email = str(obj.get("id_token_email", ""))
-        if host == me:
-            try:
-                info = apply_local_switch(alias, restart_app=restart_app, stop_ssh_ls=stop_ssh_ls, quiet=as_json)
-                results.append({
-                    "host": host,
-                    "ok": bool(info["ok"]),
-                    "alias": alias,
-                    "email": email,
-                    "credential_written": bool(info["credential_written"]),
-                    "reopen_status": str(info["reopen_status"]),
-                    "identity_confirmed": bool(info["identity_confirmed"]),
-                    "detail": str(info["detail"]),
-                })
-            except LockContentionError:
-                raise
-            except Exception as exc:
-                if not as_json:
-                    print(f"[{host}] FAIL: {exc}", file=sys.stderr)
-                results.append({
-                    "host": host,
-                    "ok": False,
-                    "alias": alias,
-                    "email": email,
-                    "credential_written": False,
-                    "reopen_status": "not-requested",
-                    "identity_confirmed": False,
-                    "detail": str(exc),
-                })
-            continue
+    results_by_host: dict[str, dict[str, Any]] = {}
+    remote_logs_by_host: dict[str, tuple[list[str], list[str]]] = {}
 
+    # Run local switch first synchronously so lock contention aborts before mutating remotes.
+    remote_targets: list[tuple[str, tuple[str, dict[str, Any], dict[str, Any]]]] = []
+    for host, spec in targets:
+        if host != me:
+            remote_targets.append((host, spec))
+            continue
+        alias, obj, _ = spec
+        email = str(obj.get("id_token_email", ""))
         try:
-            sync_res = sync_account_to_host(host, alias, obj, meta_entry, force=True)
-            cmd = f"~/.local/bin/agy-acct use {shlex.quote(alias)}"
-            if remote_flags:
-                cmd = f"{cmd} {remote_flags}"
-            proc = ssh_run(host, cmd, timeout=35)
-            if proc.returncode != 0:
-                raise RuntimeError((proc.stderr or proc.stdout).strip() or f"remote use exit {proc.returncode}")
-            if not as_json:
-                for line in proc.stdout.strip().splitlines():
-                    print(line)
-            results.append({"host": host, "ok": True, "alias": alias, "email": email, "detail": f"{email} ({sync_res})"})
+            info = apply_local_switch(alias, restart_app=restart_app, stop_ssh_ls=stop_ssh_ls, quiet=as_json)
+            results_by_host[host] = {
+                "host": host,
+                "ok": bool(info["ok"]),
+                "alias": alias,
+                "email": email,
+                "credential_written": bool(info["credential_written"]),
+                "reopen_status": str(info["reopen_status"]),
+                "identity_confirmed": bool(info["identity_confirmed"]),
+                "detail": str(info["detail"]),
+            }
+        except LockContentionError:
+            raise
         except Exception as exc:
-            msg = str(exc).splitlines()[-1] if str(exc) else "unknown error"
             if not as_json:
-                print(f"[{host}] FAIL: {msg}", file=sys.stderr)
-            results.append({"host": host, "ok": False, "alias": alias, "email": email, "detail": msg})
+                print(f"[{host}] FAIL: {exc}", file=sys.stderr)
+            results_by_host[host] = {
+                "host": host,
+                "ok": False,
+                "alias": alias,
+                "email": email,
+                "credential_written": False,
+                "reopen_status": "not-requested",
+                "identity_confirmed": False,
+                "detail": str(exc),
+            }
+
+    if remote_targets:
+        spec_by_host = dict(remote_targets)
+        remote_cache = _load_remote_stats_cache()
+        cached_mids: dict[str, str] = {
+            str(k): str(v)
+            for k, v in (remote_cache.get("host_machine_ids") or {}).items()
+            if isinstance(k, str) and isinstance(v, str) and v.strip()
+        }
+        groups = _group_remote_hosts_for_stats(
+            [h for h, _ in remote_targets],
+            cached_mids=cached_mids,
+            cfg=cfg,
+        )
+
+        def _switch_one_remote(host: str, spec: tuple[str, dict[str, Any], dict[str, Any]]) -> tuple[dict[str, Any], list[str], list[str]]:
+            alias, obj, meta_entry = spec
+            email = str(obj.get("id_token_email", ""))
+            out_lines: list[str] = []
+            err_lines: list[str] = []
+            try:
+                sync_res = sync_account_to_host(host, alias, obj, meta_entry, force=True)
+                cmd = f"~/.local/bin/agy-acct use {shlex.quote(alias)}"
+                if remote_flags:
+                    cmd = f"{cmd} {remote_flags}"
+                proc = ssh_run(host, cmd, timeout=35)
+                if proc.returncode != 0:
+                    raise RuntimeError((proc.stderr or proc.stdout).strip() or f"remote use exit {proc.returncode}")
+                if not as_json:
+                    out_lines.extend(proc.stdout.strip().splitlines())
+                return (
+                    {"host": host, "ok": True, "alias": alias, "email": email, "detail": f"{email} ({sync_res})"},
+                    out_lines,
+                    err_lines,
+                )
+            except Exception as exc:
+                msg = str(exc).splitlines()[-1] if str(exc) else "unknown error"
+                if not as_json:
+                    err_lines.append(f"[{host}] FAIL: {msg}")
+                return (
+                    {"host": host, "ok": False, "alias": alias, "email": email, "detail": msg},
+                    out_lines,
+                    err_lines,
+                )
+
+        def _switch_group(group: list[str]) -> tuple[dict[str, dict[str, Any]], dict[str, tuple[list[str], list[str]]]]:
+            group_res: dict[str, dict[str, Any]] = {}
+            group_logs: dict[str, tuple[list[str], list[str]]] = {}
+            # Check if every host alias in this physical group targets the same account
+            identities = {(spec_by_host[h][0], token_hash(spec_by_host[h][1])) for h in group}
+            if len(identities) == 1 and len(group) > 1:
+                winner_host: str | None = None
+                winner_res: dict[str, Any] | None = None
+                last_err = "unknown error"
+                for h in group:
+                    res, out_l, err_l = _switch_one_remote(h, spec_by_host[h])
+                    if res["ok"]:
+                        winner_host = h
+                        winner_res = res
+                        group_res[h] = res
+                        group_logs[h] = (out_l, [])
+                        break
+                    last_err = str(res.get("detail") or "unknown error")
+                    group_logs[h] = (out_l, err_l)
+                if winner_host is not None and winner_res is not None:
+                    alias, obj, _ = spec_by_host[winner_host]
+                    email = str(obj.get("id_token_email", ""))
+                    for h in group:
+                        if h == winner_host:
+                            continue
+                        group_res[h] = {
+                            "host": h,
+                            "ok": True,
+                            "alias": alias,
+                            "email": email,
+                            "detail": f"{email} (same host as {winner_host})",
+                        }
+                        # Suppress intermediate failover error noise once the same host succeeded
+                        group_logs[h] = ([], [])
+                else:
+                    for h in group:
+                        alias, obj, _ = spec_by_host[h]
+                        email = str(obj.get("id_token_email", ""))
+                        if h not in group_res:
+                            group_res[h] = {"host": h, "ok": False, "alias": alias, "email": email, "detail": last_err}
+                return group_res, group_logs
+
+            # Distinct accounts requested or single-host group -> run sequentially within group
+            for h in group:
+                res, out_l, err_l = _switch_one_remote(h, spec_by_host[h])
+                group_res[h] = res
+                group_logs[h] = (out_l, err_l)
+            return group_res, group_logs
+
+        if len(groups) == 1:
+            g_res, g_logs = _switch_group(groups[0])
+            results_by_host.update(g_res)
+            remote_logs_by_host.update(g_logs)
+        else:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, len(groups))) as pool:
+                futs = [pool.submit(_switch_group, grp) for grp in groups]
+                for fut in futs:
+                    g_res, g_logs = fut.result()
+                    results_by_host.update(g_res)
+                    remote_logs_by_host.update(g_logs)
+
+    results: list[dict[str, Any]] = []
+    for host, _ in targets:
+        if not as_json and host in remote_logs_by_host:
+            out_l, err_l = remote_logs_by_host[host]
+            for line in out_l:
+                print(line)
+            for line in err_l:
+                print(line, file=sys.stderr)
+        results.append(results_by_host[host])
 
     failed = sum(1 for r in results if not r["ok"])
     if as_json:
@@ -3047,6 +3280,7 @@ def cmd_all_status(args: argparse.Namespace) -> int:
             row = {
                 "host": host,
                 "ssh_target": target,
+                "cli_version": None,
                 "reachable": proc.returncode == 0,
                 "active_email": None,
                 "rt_hash": "-",
@@ -3069,6 +3303,7 @@ def cmd_all_status(args: argparse.Namespace) -> int:
             row = {
                 "host": host,
                 "ssh_target": target,
+                "cli_version": None,
                 "reachable": False,
                 "active_email": None,
                 "rt_hash": "-",
@@ -3717,6 +3952,7 @@ def _execute_agy_usage(
         text=True,
         start_new_session=True,
     )
+    _register_child_proc(proc, is_pgroup=True)
     try:
         stdout, stderr = proc.communicate(timeout=timeout)
     except subprocess.TimeoutExpired:
@@ -3726,6 +3962,8 @@ def _execute_agy_usage(
             pass
         proc.wait()
         return None, f"timed out after {timeout}s", False
+    finally:
+        _unregister_child_proc(proc)
     return _parse_usage_output(stdout, stderr, fetched_at=fetched_at)
 
 
@@ -4571,6 +4809,8 @@ def remote_stats_cache_path() -> Path:
 
 _LOG_HIST_BASE = 1.02
 _LOG_HIST_DENOM = math.log(_LOG_HIST_BASE)
+_LOG_HIST_MIN_BIN = -10000
+_LOG_HIST_MAX_BIN = 10000
 _SQLITE_MAGIC = b"SQLite format 3\x00"
 
 
@@ -4613,8 +4853,10 @@ def local_machine_id() -> str:
 
 def _log_hist_add(hist: dict[str, int], val: float) -> None:
     if isinstance(val, (int, float)) and math.isfinite(val) and val > 0:
-        key = str(round(math.log(float(val)) / _LOG_HIST_DENOM))
-        hist[key] = hist.get(key, 0) + 1
+        bin_idx = round(math.log(float(val)) / _LOG_HIST_DENOM)
+        if _LOG_HIST_MIN_BIN <= bin_idx <= _LOG_HIST_MAX_BIN:
+            key = str(bin_idx)
+            hist[key] = hist.get(key, 0) + 1
 
 
 def _merge_log_hists(target: dict[str, int], incoming: Any) -> None:
@@ -4626,7 +4868,7 @@ def _merge_log_hists(target: dict[str, int], incoming: Any) -> None:
             v_int = int(raw_v)
         except (TypeError, ValueError):
             continue
-        if v_int > 0:
+        if v_int > 0 and _LOG_HIST_MIN_BIN <= k_int <= _LOG_HIST_MAX_BIN:
             k_str = str(k_int)
             target[k_str] = target.get(k_str, 0) + v_int
 
@@ -4640,7 +4882,7 @@ def _median_from_log_hist(hist: dict[str, int]) -> float | None:
             v_int = int(raw_v)
         except (TypeError, ValueError):
             continue
-        if v_int > 0:
+        if v_int > 0 and _LOG_HIST_MIN_BIN <= k_int <= _LOG_HIST_MAX_BIN:
             items.append((k_int, v_int))
             total += v_int
     if total <= 0:
@@ -4659,6 +4901,8 @@ def _median_from_log_hist(hist: dict[str, int]) -> float | None:
         med = _value_at_rank(total // 2 + 1)
     else:
         med = 0.5 * (_value_at_rank(total // 2) + _value_at_rank(total // 2 + 1))
+    if not math.isfinite(med):
+        return None
     return round(med, 1)
 
 
@@ -4991,7 +5235,7 @@ def _save_stats_cache(cache: dict[str, Any]) -> None:
     path = stats_cache_path()
     path.parent.mkdir(parents=True, exist_ok=True)
     os.chmod(path.parent, 0o700)
-    write_secret_json(path, cache)
+    write_secret_text(path, json.dumps(cache, separators=(",", ":"), ensure_ascii=False) + "\n")
 
 
 def _load_remote_stats_cache() -> dict[str, Any]:
@@ -5017,7 +5261,7 @@ def _save_remote_stats_cache(cache: dict[str, Any]) -> None:
     path = remote_stats_cache_path()
     path.parent.mkdir(parents=True, exist_ok=True)
     os.chmod(path.parent, 0o700)
-    write_secret_json(path, cache)
+    write_secret_text(path, json.dumps(cache, separators=(",", ":"), ensure_ascii=False) + "\n")
 
 
 def collect_local_stats(
@@ -5516,18 +5760,22 @@ def collect_all_hosts_stats(
                 dst["deduped_aliases"].append(al)
                 seen.add(al)
 
+    _status_rank = {"ok": 3, "cached": 2, "needs_script_sync": 1, "offline": 0}
     for entry in raw_entries:
         mid = str(entry.get("machine_id") or "").strip()
         if mid and mid in kept_by_mid:
             kept = kept_by_mid[mid]
-            # Upgrade cached/offline placeholder if a later alias returned live ok stats
-            if kept["status"] != "ok" and entry["status"] == "ok" and not kept["is_local"]:
+            # Upgrade lower-fidelity placeholder (offline -> cached -> ok) if a later alias returned better data
+            if (
+                not kept["is_local"]
+                and _status_rank.get(str(entry["status"]), 0) > _status_rank.get(str(kept["status"]), 0)
+            ):
                 old_aliases = [kept["host"], *kept["deduped_aliases"]]
                 kept["host"] = entry["host"]
-                kept["status"] = "ok"
+                kept["status"] = entry["status"]
                 kept["report"] = entry["report"]
                 kept["fetched_at"] = entry["fetched_at"]
-                kept["error"] = None
+                kept["error"] = entry["error"]
                 kept["deduped_aliases"] = []
                 _merge_dedup_aliases(kept, entry["deduped_aliases"] + old_aliases)
             else:
@@ -5960,6 +6208,9 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main() -> int:
+    if threading.current_thread() is threading.main_thread():
+        signal.signal(signal.SIGTERM, _handle_sigterm)
+
     if len(sys.argv) == 2 and sys.argv[1] == "_kc-apply":
         return _cmd_internal_kc_apply(argparse.Namespace())
     if len(sys.argv) == 2 and sys.argv[1] == "_setup-aqua":

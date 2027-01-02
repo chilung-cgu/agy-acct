@@ -64,9 +64,20 @@ public func effectiveTier(account: AccountItem, quota: AccountQuota?) -> Account
     }
     if aTier != .unknown && qTier != .unknown {
         if qSrc == "hub" && aSrc != "hub" {
+            // Only let qSrc == "hub" beat aSrc == "inferred" when both agree on paid status (e.g. Pro -> Ultra)
+            if aSrc == "inferred" && qTier.isPaid != aTier.isPaid {
+                return aTier
+            }
             return qTier
         }
         if qSrc == "inferred" && qTier.isPaid != aTier.isPaid {
+            // Only let qSrc == "inferred" override aSrc == "hub" when quota is fresh (ok && !stale)
+            if aSrc == "hub" {
+                if let quota, quota.ok && !quota.stale {
+                    return qTier
+                }
+                return aTier
+            }
             return qTier
         }
         return aTier
@@ -301,15 +312,17 @@ public func switchMenuLabel(
     for account: AccountItem,
     quota: AccountQuota?,
     now: Date = Date(),
-    privacyMode: Bool = false
+    privacyMode: Bool = false,
+    language: AppLanguage = .en
 ) -> String {
+    let l10n = L10n(language: language)
     let tier = effectiveTier(account: account, quota: quota)
     var prefix = account.alias
     if let badge = tier.menuBadge {
         prefix += " \(badge)"
     }
     if account.disabled {
-        prefix += " [Paused]"
+        prefix += " \(l10n.switchMenuPausedTag)"
     }
 
     let fallbackLabel = privacyMode ? prefix : "\(prefix) (\(account.email))"
@@ -330,7 +343,7 @@ public func switchMenuLabel(
             guard let frac = quota.geminiEffectiveFraction else { continue }
             emittedGemini = true
             if quota.isGeminiFullyReady {
-                parts.append("G 100% (Ready)")
+                parts.append("G 100% \(l10n.switchMenuReadyTag)")
             } else {
                 let clamped = min(max(frac, 0), 1)
                 let pct = Int((clamped * 100).rounded())

@@ -132,6 +132,7 @@ public struct CLIRunner: Sendable {
                         }
                     }
                     guard shouldKill else { return }
+                    timer.cancel()
                     let pid = proc.processIdentifier
                     if proc.isRunning {
                         proc.terminate()
@@ -147,6 +148,7 @@ public struct CLIRunner: Sendable {
 
                 group.enter()
                 DispatchQueue.global(qos: .userInitiated).async {
+                    defer { try? stdoutPipe.fileHandleForReading.close() }
                     let data = stdoutPipe.fileHandleForReading.readDataToEndOfFile()
                     box.lock.withLock { box.outData = data }
                     group.leave()
@@ -154,6 +156,7 @@ public struct CLIRunner: Sendable {
 
                 group.enter()
                 DispatchQueue.global(qos: .userInitiated).async {
+                    defer { try? stderrPipe.fileHandleForReading.close() }
                     let data = stderrPipe.fileHandleForReading.readDataToEndOfFile()
                     box.lock.withLock { box.errData = data }
                     group.leave()

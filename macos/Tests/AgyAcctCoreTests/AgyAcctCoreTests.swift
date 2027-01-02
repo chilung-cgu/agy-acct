@@ -1981,4 +1981,276 @@ struct AgyAcctCoreTests {
         }
         #expect(timedOut == true)
     }
+
+    @Test("Part A: HostStatus decodes cli_version and mergeHostStatuses preserves cached cli_version")
+    func cliVersionDecodingAndStalePreservation() throws {
+        let jsonNew = """
+        {"host": "node-a", "ssh_target": "node-a", "reachable": true, "cli_version": "0.3.3", "active_email": "work@example.com", "rt_hash": "aaa111"}
+        """
+        let jsonLegacy = """
+        {"host": "node-b", "ssh_target": "node-b", "reachable": true, "active_email": "work@example.com", "rt_hash": "bbb222"}
+        """
+        let nodeA = try JSONDecoder().decode(HostStatus.self, from: Data(jsonNew.utf8))
+        let nodeB = try JSONDecoder().decode(HostStatus.self, from: Data(jsonLegacy.utf8))
+        #expect(nodeA.cliVersion == "0.3.3")
+        #expect(nodeB.cliVersion == nil)
+
+        // When node-a goes unreachable, mergeHostStatuses preserves last known cliVersion alongside activeEmail
+        let nodeADown = HostStatus(host: "node-a", sshTarget: "node-a", reachable: false, warnings: ["timeout"])
+        let merged = mergeHostStatuses(previous: [nodeA], incoming: [nodeADown])
+        #expect(merged.count == 1)
+        #expect(merged[0].stalePreserved == true)
+        #expect(merged[0].cliVersion == "0.3.3")
+        #expect(merged[0].activeEmail == "work@example.com")
+    }
+
+    @Test("AUD-01: QuotaBucket/AccountQuota pre-cache parsed dates without leaking keys and formatRelativeMinutes works in EN/ZH")
+    func cachedDatesAndMinuteRelativeFormatting() throws {
+        let bucketJSON = """
+        {"id": "gemini-weekly", "name": "Gemini", "window": "weekly", "remaining_fraction": 0.75, "reset_time": "2026-12-31T12:00:00Z"}
+        """
+        let bucket = try JSONDecoder().decode(QuotaBucket.self, from: Data(bucketJSON.utf8))
+        #expect(bucket.resetDate != nil)
+        let encodedBucket = String(decoding: try JSONEncoder().encode(bucket), as: UTF8.self)
+        #expect(!encodedBucket.contains("resetDate"))
+
+        let quota = AccountQuota(alias: "work", ok: true, fetchedAt: "2026-12-31T11:30:00Z", groups: [])
+        #expect(quota.fetchedDate != nil)
+        let encodedQuota = String(decoding: try JSONEncoder().encode(quota), as: UTF8.self)
+        #expect(!encodedQuota.contains("fetchedDate"))
+
+        let base = Date(timeIntervalSince1970: 1_700_000_000)
+        #expect(formatRelativeMinutes(since: base, now: base.addingTimeInterval(20), language: .en) == "<1m")
+        #expect(formatRelativeMinutes(since: base, now: base.addingTimeInterval(20), language: .zhHant) == "<1 分鐘")
+        #expect(formatRelativeMinutes(since: base, now: base.addingTimeInterval(185), language: .en) == "3m ago")
+        #expect(formatRelativeMinutes(since: base, now: base.addingTimeInterval(185), language: .zhHant) == "3 分鐘前")
+        #expect(formatRelativeMinutes(since: base, now: base.addingTimeInterval(7300), language: .en) == "2h ago")
+        #expect(formatRelativeMinutes(since: base, now: base.addingTimeInterval(7300), language: .zhHant) == "2 小時前")
+        #expect(formatRelativeMinutes(since: base, now: base.addingTimeInterval(180_000), language: .en) == "2d ago")
+        #expect(formatRelativeMinutes(since: base, now: base.addingTimeInterval(180_000), language: .zhHant) == "2 天前")
+    }
+
+    @Test("AUD-02: FileChangePoller.syncSnapshots suppresses self-writes and .meta watch skips SSH all-status")
+    @MainActor
+    func fileChangePollerSyncSnapshotsAndMetaWatchNoSsh() async throws {
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("agy-acct-aud02-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let metaURL = tmpDir.appendingPathComponent(".meta.json")
+        let quotaURL = tmpDir.appendingPathComponent("quota.json")
+        var events: [Set<WatchedFileKind>] = []
+        let poller = FileChangePoller(paths: [.meta: metaURL.path, .quota: quotaURL.path], intervalSeconds: 60) { changed in
+            events.append(changed)
+        }
+        poller.start()
+        defer { poller.stop() }
+
+        // App writes .meta.json and immediately calls syncSnapshots() -> checkOnce must emit NOTHING
+        try Data("{\"a\":{\"note\":\"self\"}}".utf8).write(to: metaURL)
+        poller.syncSnapshots()
+        poller.checkOnce()
+        #expect(events.isEmpty)
+
+        // Subsequent external modification IS detected
+        try Data("{\"a\":{\"note\":\"external-change\"}}".utf8).write(to: metaURL)
+        poller.checkOnce()
+        #expect(events == [[.meta]])
+
+        // AppState.handleWatchedChanges([.meta]) calls list --json only (zero all-status SSH)
+        let fakeCLI = tmpDir.appendingPathComponent("fake-cli.py")
+        let callLog = tmpDir.appendingPathComponent("calls.log")
+        let script = """
+        #!/usr/bin/env python3
+        import json, os, sys
+        args = sys.argv[1:]
+        with open(os.environ["CALL_LOG"], "a", encoding="utf-8") as fh:
+            fh.write(" ".join(args) + "\\n")
+        if args and args[0] == "list":
+            print(json.dumps([{"alias": "w", "email": "w@example.com", "updated_display": "now", "rt_hash": "h1", "active": True, "active_exact": True}]))
+        elif args and args[0] == "all-status":
+            print(json.dumps([]))
+        """
+        try Data(script.utf8).write(to: fakeCLI)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: fakeCLI.path)
+
+        let state = AppState(cliPath: fakeCLI.path, environmentOverrides: ["CALL_LOG": callLog.path], preferences: InMemoryPreferencesStore())
+        var mutationCallbacks = 0
+        state.onLocalFilesMutated = { mutationCallbacks += 1 }
+        await state.handleWatchedChanges([.meta])
+
+        let calls = try String(contentsOf: callLog, encoding: .utf8).split(separator: "\n").map(String.init)
+        #expect(calls.contains { $0.hasPrefix("list ") })
+        #expect(!calls.contains { $0.contains("all-status") })
+        #expect(mutationCallbacks == 1)
+    }
+
+    @Test("AUD-09 & HRD-02: Banner preservation across refreshAll and fast single-host switch refresh")
+    @MainActor
+    func bannerPreservationAndScopedSingleHostSwitch() async throws {
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("agy-acct-aud09-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let fakeCLI = tmpDir.appendingPathComponent("fake-cli.py")
+        let callLog = tmpDir.appendingPathComponent("calls.log")
+        let script = """
+        #!/usr/bin/env python3
+        import json, os, sys
+        args = sys.argv[1:]
+        with open(os.environ["CALL_LOG"], "a", encoding="utf-8") as fh:
+            fh.write(" ".join(args) + "\\n")
+        cmd = args[0] if args else ""
+        if cmd == "list":
+            print(json.dumps([{"alias": "work", "email": "work@example.com", "updated_display": "now", "rt_hash": "h1", "active": True, "active_exact": True}]))
+        elif cmd == "hosts":
+            print(json.dumps({"self_host": "local", "config_path": "/tmp/cfg", "hosts": [{"host": "local", "is_self": True, "ssh_target": None, "aliases": []}]}))
+        elif cmd == "all-status":
+            if "--hosts" in args:
+                h = args[args.index("--hosts") + 1]
+                print(json.dumps([{"host": h, "reachable": True, "cli_version": "0.3.3", "active_email": "work@example.com", "rt_hash": "h1"}]))
+            else:
+                print(json.dumps([
+                    {"host": "local", "reachable": True, "cli_version": "0.3.3", "active_email": "work@example.com", "rt_hash": "h1"},
+                    {"host": "node-a", "ssh_target": "node-a", "reachable": True, "cli_version": "0.3.3", "active_email": "work@example.com", "rt_hash": "h1"}
+                ]))
+        elif cmd == "set":
+            if os.environ.get("FAIL_SWITCH") == "1":
+                print(json.dumps([{"host": "local", "ok": False, "alias": "work", "email": "work@example.com", "detail": "lock contention"}]))
+            else:
+                print(json.dumps([{"host": "local", "ok": True, "alias": "work", "email": "work@example.com", "detail": "work@example.com"}]))
+        elif cmd == "use":
+            print(json.dumps({"ok": False, "host": "local", "alias": "work", "email": "work@example.com", "credential_written": False, "reopen_status": "skipped-busy-hub", "identity_confirmed": False, "detail": "busy"}))
+        """
+        try Data(script.utf8).write(to: fakeCLI)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: fakeCLI.path)
+
+        // 1. Failed switch preserves its error banner across follow-up refresh
+        let failState = AppState(
+            cliPath: fakeCLI.path,
+            environmentOverrides: ["CALL_LOG": callLog.path, "FAIL_SWITCH": "1"],
+            preferences: InMemoryPreferencesStore()
+        )
+        await failState.refreshAll()
+        await failState.switchHost("local", to: "work")
+        #expect(failState.bannerIsError == true)
+        #expect(failState.bannerMessage?.contains("lock contention") == true)
+
+        // 2. Scoped HRD-02: switchHost only called `all-status --hosts local`, not full all-status
+        let logLines = try String(contentsOf: callLog, encoding: .utf8).split(separator: "\n").map(String.init)
+        #expect(logLines.contains { $0.contains("all-status --json --hosts local") })
+
+        // 3. reopenLocalAntigravityApp returning skipped-busy-hub keeps error banner intact
+        await failState.reopenLocalAntigravityApp(forAccount: "work")
+        #expect(failState.bannerIsError == true)
+        #expect(failState.bannerMessage?.contains("busy") == true || failState.bannerMessage?.contains("Skipped") == true)
+
+        // 4. refreshAll(preserveBanner: true) preserves non-refresh error banner
+        await failState.refreshAll(preserveBanner: true)
+        #expect(failState.bannerIsError == true)
+        #expect(failState.bannerMessage != nil)
+    }
+
+    @Test("AUD-03, AUD-04, AUD-05, AUD-06: Stats mismatch, concurrent refreshAll+quota, tier parity, and localization")
+    @MainActor
+    func statsScopeConcurrentRefreshTierParityAndL10n() async throws {
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("agy-acct-aud3456-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let fakeCLI = tmpDir.appendingPathComponent("fake-cli.py")
+        let script = """
+        #!/usr/bin/env python3
+        import json, os, sys, time
+        args = sys.argv[1:]
+        cmd = args[0] if args else ""
+        if cmd == "list":
+            time.sleep(0.25)
+            print(json.dumps([
+                {"alias": "acct1", "email": "a1@example.com", "updated_display": "now", "rt_hash": "h1", "active": True, "active_exact": True, "tier": "free", "tier_label": "Free", "tier_source": "hub"},
+                {"alias": "acct2", "email": "a2@example.com", "updated_display": "now", "rt_hash": "h2", "active": False, "active_exact": False, "tier": "pro", "tier_label": "Pro", "tier_source": "inferred"}
+            ]))
+        elif cmd == "hosts":
+            print(json.dumps({"self_host": "local", "config_path": "/tmp/cfg", "hosts": [{"host": "local", "is_self": True, "ssh_target": None, "aliases": []}]}))
+        elif cmd == "all-status":
+            print(json.dumps([{"host": "local", "reachable": True, "cli_version": "0.3.3", "active_email": "a1@example.com", "rt_hash": "h1"}]))
+        elif cmd == "quota":
+            time.sleep(0.03)
+            print(json.dumps({
+                "version": "0.3.3",
+                "generated_at": "2026-12-31T00:00:00Z",
+                "accounts": [{"alias": "acct1", "email": "a1@example.com", "ok": True, "stale": False, "tier": "pro", "tier_label": "Pro", "tier_source": "inferred", "groups": []}]
+            }))
+        elif cmd == "stats":
+            if "--all-hosts" in args:
+                sys.stderr.write("ssh stats failed\\n")
+                sys.exit(1)
+            print(json.dumps({"version": "0.3.3", "scope": "local", "days": "7", "generated_at": "2026-12-31T00:00:00Z", "conversations_scanned": 2, "generations_count": 4, "total_input_tokens": 100, "total_output_tokens": 50, "total_cache_read_tokens": 0, "hosts": [], "models": []}))
+        """
+        try Data(script.utf8).write(to: fakeCLI)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: fakeCLI.path)
+
+        // AUD-04: refreshQuota finishes BEFORE slow refreshAll's listAccounts -> refreshAll must NOT drop acct2!
+        let state = AppState(cliPath: fakeCLI.path, preferences: InMemoryPreferencesStore())
+        state.accounts = [makeAccount("acct1", tier: .free, tierSource: "hub")]
+        async let rAll: Void = state.refreshAll()
+        async let rQuota: Void = state.refreshQuota(force: true)
+        _ = await (rAll, rQuota)
+        #expect(state.accounts.map(\.alias) == ["acct1", "acct2"])
+
+        // AUD-03: local 7d stats succeeds, subsequent all-hosts 30d fails -> statsError set while cached report keeps scope="local", days="7"
+        await state.loadLocalStats(days: .sevenDays, scope: .local, force: true)
+        #expect(state.statsReport?.scope == "local")
+        #expect(state.statsReport?.days == "7")
+        #expect(state.statsUpdatedAt != nil)
+        #expect(state.statsError == nil)
+
+        await state.loadLocalStats(days: .thirtyDays, scope: .allHosts, force: true)
+        #expect(state.statsError != nil)
+        #expect(state.statsReport?.scope == "local")
+        #expect(state.statsReport?.days == "7")
+
+        // AUD-06: Tier parity edge cases (stale hub vs inferred, stale quota never overwrites fresh hub/manual)
+        let inferredPro = makeAccount("p1", tier: .pro, tierSource: "inferred")
+        let staleHubFreeQuota = AccountQuota(alias: "p1", ok: true, stale: false, tier: .free, tierLabel: "Free", tierSource: "hub")
+        #expect(effectiveTier(account: inferredPro, quota: staleHubFreeQuota) == .pro)
+
+        let hubUltraQuota = AccountQuota(alias: "p1", ok: true, stale: false, tier: .ultra, tierLabel: "Ultra", tierSource: "hub")
+        #expect(effectiveTier(account: inferredPro, quota: hubUltraQuota) == .ultra)
+
+        let hubProAcct = makeAccount("p2", tier: .pro, tierSource: "hub")
+        let staleInferredFree = AccountQuota(alias: "p2", ok: false, stale: true, tier: .free, tierLabel: "Free", tierSource: "inferred")
+        #expect(effectiveTier(account: hubProAcct, quota: staleInferredFree) == .pro)
+
+        let freshInferredFree = AccountQuota(alias: "p2", ok: true, stale: false, tier: .free, tierLabel: "Free", tierSource: "inferred")
+        #expect(effectiveTier(account: hubProAcct, quota: freshInferredFree) == .free)
+
+        let manualAcct = makeAccount("p3", tier: .free, tierSource: "manual", note: "keep-note")
+        let freshInferredPro = AccountQuota(alias: "p3", ok: true, stale: false, tier: .pro, tierLabel: "Pro", tierSource: "inferred", note: "keep-note")
+        let recState = AppState(cliPath: nil, preferences: InMemoryPreferencesStore())
+        recState.accounts = [hubProAcct, manualAcct]
+        recState.reconcileAccountMetadata(from: [staleInferredFree, freshInferredPro])
+        #expect(recState.accounts[0].tier == .pro)       // stale quota did NOT overwrite fresh hub Pro
+        #expect(recState.accounts[1].tier == .free)      // manual Free NEVER overwritten
+        #expect(recState.accounts[1].tierSource == "manual")
+
+        // AUD-05: Localized banners & switchMenuLabel ZH tags
+        let zh = L10n(language: .zhHant)
+        let en = L10n(language: .en)
+        #expect(zh.bannerSwitchedHost("local", to: "work").contains("已將"))
+        #expect(en.bannerSwitchedHost("local", to: "work").contains("Switched"))
+        #expect(zh.hostCliNeedsSync("0.2.3") == "v0.2.3 · 需同步")
+        #expect(en.hostCliNeedsSync("0.2.3") == "v0.2.3 · Needs sync")
+        #expect(zh.hostCliOldNeedsSync == "舊版 · 需同步")
+        #expect(en.hostCliOldNeedsSync == "Old · Needs sync")
+        let pausedAcct = makeAccount("p_zh", tier: .pro, tierSource: "inferred", disabled: true)
+        let readyBucket = QuotaBucket(id: "gemini-weekly", name: "Gemini", window: "weekly", pool: "gemini-shared", remainingFraction: 1.0)
+        let readyQuota = AccountQuota(alias: "p_zh", ok: true, groups: [QuotaGroup(name: "Gemini", buckets: [readyBucket])])
+        let zhMenu = switchMenuLabel(for: pausedAcct, quota: readyQuota, language: .zhHant)
+        #expect(zhMenu.contains("[已暫停]"))
+        #expect(zhMenu.contains("(就緒)"))
+    }
 }

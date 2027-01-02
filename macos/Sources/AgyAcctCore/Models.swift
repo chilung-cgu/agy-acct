@@ -152,6 +152,7 @@ public struct HostStatus: Sendable, Codable, Equatable, Identifiable {
     public let host: String
     public let hostname: String?
     public let os: String?
+    public let cliVersion: String?
     public let sshTarget: String?
     public let reachable: Bool
     public let activeEmail: String?
@@ -186,6 +187,7 @@ public struct HostStatus: Sendable, Codable, Equatable, Identifiable {
         host: String,
         hostname: String? = nil,
         os: String? = nil,
+        cliVersion: String? = nil,
         sshTarget: String? = nil,
         reachable: Bool = true,
         activeEmail: String? = nil,
@@ -219,6 +221,7 @@ public struct HostStatus: Sendable, Codable, Equatable, Identifiable {
         self.host = host
         self.hostname = hostname
         self.os = os
+        self.cliVersion = cliVersion
         self.sshTarget = sshTarget
         self.reachable = reachable
         self.activeEmail = activeEmail
@@ -254,6 +257,7 @@ public struct HostStatus: Sendable, Codable, Equatable, Identifiable {
         case host
         case hostname
         case os
+        case cliVersion = "cli_version"
         case sshTarget = "ssh_target"
         case reachable
         case activeEmail = "active_email"
@@ -289,6 +293,7 @@ public struct HostStatus: Sendable, Codable, Equatable, Identifiable {
         host = try c.decode(String.self, forKey: .host)
         hostname = try c.decodeIfPresent(String.self, forKey: .hostname)
         os = try c.decodeIfPresent(String.self, forKey: .os)
+        cliVersion = try c.decodeIfPresent(String.self, forKey: .cliVersion)
         sshTarget = try c.decodeIfPresent(String.self, forKey: .sshTarget)
         reachable = try c.decodeIfPresent(Bool.self, forKey: .reachable) ?? true
         activeEmail = try c.decodeIfPresent(String.self, forKey: .activeEmail)
@@ -587,6 +592,7 @@ public func mergeHostStatuses(previous: [HostStatus], incoming: [HostStatus]) ->
             host: row.host,
             hostname: row.hostname ?? prev.hostname,
             os: row.os ?? prev.os,
+            cliVersion: row.cliVersion ?? prev.cliVersion,
             sshTarget: row.sshTarget ?? prev.sshTarget,
             reachable: false,
             activeEmail: prevEmail,
@@ -629,6 +635,7 @@ public struct QuotaBucket: Sendable, Codable, Equatable, Identifiable {
     public let pool: String
     public let remainingFraction: Double?
     public let resetTime: String?
+    public let resetDate: Date?
     public let disabled: Bool
     public let description: String?
     public let ready: Bool?
@@ -650,6 +657,7 @@ public struct QuotaBucket: Sendable, Codable, Equatable, Identifiable {
         self.pool = pool
         self.remainingFraction = remainingFraction
         self.resetTime = resetTime
+        self.resetDate = parseISO8601Date(resetTime)
         self.disabled = disabled
         self.description = description
         self.ready = ready
@@ -675,9 +683,23 @@ public struct QuotaBucket: Sendable, Codable, Equatable, Identifiable {
         pool = try c.decodeIfPresent(String.self, forKey: .pool) ?? ""
         remainingFraction = try c.decodeIfPresent(Double.self, forKey: .remainingFraction)
         resetTime = try c.decodeIfPresent(String.self, forKey: .resetTime)
+        resetDate = parseISO8601Date(resetTime)
         disabled = try c.decodeIfPresent(Bool.self, forKey: .disabled) ?? false
         description = try c.decodeIfPresent(String.self, forKey: .description)
         ready = try c.decodeIfPresent(Bool.self, forKey: .ready)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(id, forKey: .id)
+        try c.encode(name, forKey: .name)
+        try c.encode(window, forKey: .window)
+        try c.encode(pool, forKey: .pool)
+        try c.encodeIfPresent(remainingFraction, forKey: .remainingFraction)
+        try c.encodeIfPresent(resetTime, forKey: .resetTime)
+        try c.encode(disabled, forKey: .disabled)
+        try c.encodeIfPresent(description, forKey: .description)
+        try c.encodeIfPresent(ready, forKey: .ready)
     }
 
     /// True if this bucket belongs to a dedicated Gemini pool (e.g. argon/carbon), isolated from shared Gemini sorting & Ready.
@@ -696,10 +718,6 @@ public struct QuotaBucket: Sendable, Codable, Equatable, Identifiable {
         if lowId.contains("argon") { return "Argon" }
         if lowId.contains("carbon") { return "Carbon" }
         return "Dedicated"
-    }
-
-    public var resetDate: Date? {
-        parseISO8601Date(resetTime)
     }
 
     public var displayedPercent: Int? {
@@ -747,6 +765,32 @@ public struct QuotaBucket: Sendable, Codable, Equatable, Identifiable {
     }
 }
 
+private final class ISO8601FormatterPool: @unchecked Sendable {
+    static let shared = ISO8601FormatterPool()
+    private let lock = NSLock()
+    private let withFractional: ISO8601DateFormatter
+    private let plain: ISO8601DateFormatter
+
+    private init() {
+        let f1 = ISO8601DateFormatter()
+        f1.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        self.withFractional = f1
+
+        let f2 = ISO8601DateFormatter()
+        f2.formatOptions = [.withInternetDateTime]
+        self.plain = f2
+    }
+
+    func parse(_ isoString: String, hasFraction: Bool) -> Date? {
+        lock.lock()
+        defer { lock.unlock() }
+        if hasFraction, let d = withFractional.date(from: isoString) {
+            return d
+        }
+        return plain.date(from: isoString)
+    }
+}
+
 public func parseISO8601Date(_ raw: String?) -> Date? {
     guard let raw else { return nil }
     var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -784,16 +828,7 @@ public func parseISO8601Date(_ raw: String?) -> Date? {
         }
     }
 
-    if s.contains(".") {
-        let withFrac = ISO8601DateFormatter()
-        withFrac.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        if let d = withFrac.date(from: s) {
-            return d
-        }
-    }
-    let plain = ISO8601DateFormatter()
-    plain.formatOptions = [.withInternetDateTime]
-    return plain.date(from: s)
+    return ISO8601FormatterPool.shared.parse(s, hasFraction: s.contains("."))
 }
 
 public struct QuotaGroup: Sendable, Codable, Equatable, Identifiable {
@@ -875,6 +910,7 @@ public struct AccountQuota: Sendable, Codable, Equatable, Identifiable {
     public let ok: Bool
     public let source: String
     public let fetchedAt: String?
+    public let fetchedDate: Date?
     public let fromCache: Bool
     public let stale: Bool
     public let error: String?
@@ -910,6 +946,7 @@ public struct AccountQuota: Sendable, Codable, Equatable, Identifiable {
         self.ok = ok
         self.source = source
         self.fetchedAt = fetchedAt
+        self.fetchedDate = parseISO8601Date(fetchedAt)
         self.fromCache = fromCache
         self.stale = stale
         self.error = error
@@ -949,6 +986,7 @@ public struct AccountQuota: Sendable, Codable, Equatable, Identifiable {
         ok = try c.decodeIfPresent(Bool.self, forKey: .ok) ?? false
         source = try c.decodeIfPresent(String.self, forKey: .source) ?? "saved"
         fetchedAt = try c.decodeIfPresent(String.self, forKey: .fetchedAt)
+        fetchedDate = parseISO8601Date(fetchedAt)
         fromCache = try c.decodeIfPresent(Bool.self, forKey: .fromCache) ?? false
         stale = try c.decodeIfPresent(Bool.self, forKey: .stale) ?? false
         error = try c.decodeIfPresent(String.self, forKey: .error)
@@ -962,8 +1000,24 @@ public struct AccountQuota: Sendable, Codable, Equatable, Identifiable {
         groups = try c.decodeIfPresent([QuotaGroup].self, forKey: .groups) ?? []
     }
 
-    public var fetchedDate: Date? {
-        parseISO8601Date(fetchedAt)
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(alias, forKey: .alias)
+        try c.encode(email, forKey: .email)
+        try c.encode(ok, forKey: .ok)
+        try c.encode(source, forKey: .source)
+        try c.encodeIfPresent(fetchedAt, forKey: .fetchedAt)
+        try c.encode(fromCache, forKey: .fromCache)
+        try c.encode(stale, forKey: .stale)
+        try c.encodeIfPresent(error, forKey: .error)
+        try c.encode(needsLogin, forKey: .needsLogin)
+        try c.encode(tokenRotated, forKey: .tokenRotated)
+        try c.encode(tier, forKey: .tier)
+        try c.encode(tierLabel, forKey: .tierLabel)
+        try c.encode(tierSource, forKey: .tierSource)
+        try c.encode(note, forKey: .note)
+        try c.encode(disabled, forKey: .disabled)
+        try c.encode(groups, forKey: .groups)
     }
 
     public var hasUsableQuota: Bool {
@@ -1499,4 +1553,26 @@ public func formatDurationMs(_ ms: Double) -> String {
         return String(format: "%.2f s", ms / 1000.0)
     }
     return "\(Int(ms.rounded())) ms"
+}
+
+public func formatRelativeMinutes(
+    since date: Date,
+    now: Date = Date(),
+    language: AppLanguage = .en
+) -> String {
+    let zh = language == .zhHant
+    let elapsed = max(0, Int(now.timeIntervalSince(date)))
+    if elapsed < 60 {
+        return zh ? "<1 分鐘" : "<1m"
+    }
+    if elapsed < 3600 {
+        let mins = elapsed / 60
+        return zh ? "\(mins) 分鐘前" : "\(mins)m ago"
+    }
+    if elapsed < 86400 {
+        let hrs = elapsed / 3600
+        return zh ? "\(hrs) 小時前" : "\(hrs)h ago"
+    }
+    let days = elapsed / 86400
+    return zh ? "\(days) 天前" : "\(days)d ago"
 }

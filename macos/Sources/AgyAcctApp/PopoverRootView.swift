@@ -42,6 +42,7 @@ struct VisualEffectBackground: NSViewRepresentable {
 @MainActor
 @Observable
 final class PopoverFormModel {
+    var isPanelVisible: Bool = false
     var selectedTab: MainTab = .hosts
     var bulkAlias: String = ""
     var newAlias: String = ""
@@ -68,44 +69,56 @@ struct PopoverRootView: View {
     private var l10n: L10n { state.l10n }
 
     var body: some View {
-        ZStack {
-            VisualEffectBackground(material: .popover, blendingMode: .behindWindow)
+        Group {
+            if form.isPanelVisible {
+                ZStack {
+                    VisualEffectBackground(material: .popover, blendingMode: .behindWindow)
 
-            VStack(spacing: 10) {
-                headerBar
-                if let banner = state.bannerMessage {
-                    bannerView(text: banner, isError: state.bannerIsError)
+                    VStack(spacing: 10) {
+                        headerBar
+                        if let banner = state.bannerMessage {
+                            bannerView(text: banner, isError: state.bannerIsError)
+                        }
+
+                        Picker("", selection: $form.selectedTab) {
+                            ForEach(MainTab.allCases) { tab in
+                                Text(tab.title(l10n)).tag(tab)
+                            }
+                        }
+                        .labelsHidden()
+                        .pickerStyle(.segmented)
+
+                        Group {
+                            switch form.selectedTab {
+                            case .hosts:
+                                hostsTab
+                            case .accounts:
+                                accountsTab
+                            case .stats:
+                                statsTab
+                            case .settings:
+                                settingsTab
+                            }
+                        }
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    }
+                    .padding(14)
                 }
-
-                Picker("", selection: $form.selectedTab) {
-                    ForEach(MainTab.allCases) { tab in
-                        Text(tab.title(l10n)).tag(tab)
+                .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                        .strokeBorder(Color.primary.opacity(0.14), lineWidth: 1)
+                )
+                .onAppear {
+                    let validAliases = Set(state.accounts.map(\.alias))
+                    if form.bulkAlias.isEmpty || !validAliases.contains(form.bulkAlias) {
+                        form.bulkAlias = switchMenuAccounts.first?.alias ?? ""
                     }
                 }
-                .labelsHidden()
-                .pickerStyle(.segmented)
-
-                Group {
-                    switch form.selectedTab {
-                    case .hosts:
-                        hostsTab
-                    case .accounts:
-                        accountsTab
-                    case .stats:
-                        statsTab
-                    case .settings:
-                        settingsTab
-                    }
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                Color.clear
             }
-            .padding(14)
         }
-        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .strokeBorder(Color.primary.opacity(0.14), lineWidth: 1)
-        )
         .onChange(of: state.accounts) { _, newAccounts in
             let validAliases = Set(newAccounts.map(\.alias))
             if form.bulkAlias.isEmpty || !validAliases.contains(form.bulkAlias) {
@@ -161,7 +174,7 @@ struct PopoverRootView: View {
                 }
                 .buttonStyle(.borderless)
                 .fixedSize()
-                .help("Open GitHub release \(release.tag)")
+                .help(l10n.helpOpenRelease(release.tag))
             }
 
             Menu {
@@ -233,7 +246,10 @@ struct PopoverRootView: View {
     // MARK: - Hosts Tab
 
     private var hostsTab: some View {
-        VStack(spacing: 10) {
+        let menuAccounts = switchMenuAccounts
+        let localCliVersion = state.hostStatuses.first(where: { $0.sshTarget == nil })?.cliVersion ?? state.appVersion
+
+        return VStack(spacing: 10) {
             if !state.accounts.isEmpty {
                 HStack(spacing: 8) {
                     Text(l10n.switchAll)
@@ -242,7 +258,7 @@ struct PopoverRootView: View {
                         .fixedSize()
 
                     Picker("", selection: $form.bulkAlias) {
-                        ForEach(switchMenuAccounts) { acct in
+                        ForEach(menuAccounts) { acct in
                             Text(acct.alias).tag(acct.alias)
                         }
                     }
@@ -250,7 +266,7 @@ struct PopoverRootView: View {
                     .frame(maxWidth: .infinity)
 
                     Button(l10n.apply) {
-                        let target = form.bulkAlias.isEmpty ? (switchMenuAccounts.first?.alias ?? "") : form.bulkAlias
+                        let target = form.bulkAlias.isEmpty ? (menuAccounts.first?.alias ?? "") : form.bulkAlias
                         guard !target.isEmpty else { return }
                         Task { await state.switchAllHosts(to: target) }
                     }
@@ -271,10 +287,17 @@ struct PopoverRootView: View {
                 )
                 Spacer()
             } else {
-                ScrollView {
-                    LazyVStack(spacing: 8) {
-                        ForEach(state.hostStatuses) { host in
-                            hostCard(host)
+                TimelineView(.periodic(from: .now, by: 60)) { context in
+                    ScrollView {
+                        LazyVStack(spacing: 8) {
+                            ForEach(state.hostStatuses) { host in
+                                hostCard(
+                                    host,
+                                    menuAccounts: menuAccounts,
+                                    localCliVersion: localCliVersion,
+                                    now: context.date
+                                )
+                            }
                         }
                     }
                 }
@@ -298,7 +321,58 @@ struct PopoverRootView: View {
         return email
     }
 
-    private func hostCard(_ host: HostStatus) -> some View {
+    @ViewBuilder
+    private func remoteCliVersionBadge(for host: HostStatus, localCliVersion: String) -> some View {
+        if host.sshTarget != nil {
+            if host.reachable {
+                if let remoteVer = host.cliVersion, !remoteVer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    if UpdateChecker.isNewer(localCliVersion, than: remoteVer) {
+                        Text(l10n.hostCliNeedsSync(remoteVer))
+                            .font(.caption2.weight(.medium))
+                            .foregroundStyle(.orange)
+                            .lineLimit(1)
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1)
+                            .background(Capsule().fill(Color.orange.opacity(0.15)))
+                            .fixedSize()
+                            .help(l10n.helpRemoteCliNeedsSync(localCliVersion))
+                    } else {
+                        Text("v\(remoteVer)")
+                            .font(.caption2.monospaced())
+                            .foregroundStyle(.tertiary)
+                            .lineLimit(1)
+                            .fixedSize()
+                    }
+                } else {
+                    Text(l10n.hostCliOldNeedsSync)
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(.orange)
+                        .lineLimit(1)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1)
+                        .background(Capsule().fill(Color.orange.opacity(0.15)))
+                        .fixedSize()
+                        .help(l10n.helpRemoteCliNeedsSync(localCliVersion))
+                }
+            } else if host.stalePreserved,
+                      let cachedVer = host.cliVersion,
+                      !cachedVer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            {
+                Text("v\(cachedVer)")
+                    .font(.caption2.monospaced())
+                    .foregroundStyle(.tertiary)
+                    .lineLimit(1)
+                    .fixedSize()
+            }
+        }
+    }
+
+    func hostCard(
+        _ host: HostStatus,
+        menuAccounts: [AccountItem],
+        localCliVersion: String,
+        now: Date
+    ) -> some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 6) {
                 Circle()
@@ -308,6 +382,7 @@ struct PopoverRootView: View {
                 Text(host.host)
                     .font(.subheadline.weight(.semibold))
                     .lineLimit(1)
+                    .truncationMode(.tail)
 
                 Text(host.sshTarget == nil ? l10n.badgeThisMac : "SSH")
                     .font(.caption2.weight(.medium))
@@ -315,6 +390,7 @@ struct PopoverRootView: View {
                     .padding(.horizontal, 5)
                     .padding(.vertical, 1)
                     .background(Capsule().fill(Color.secondary.opacity(0.16)))
+                    .fixedSize()
 
                 if host.stalePreserved {
                     Text(l10n.badgeCached)
@@ -324,39 +400,42 @@ struct PopoverRootView: View {
                         .padding(.horizontal, 5)
                         .padding(.vertical, 1)
                         .background(Capsule().fill(Color.orange.opacity(0.15)))
+                        .fixedSize()
                 }
 
-                Spacer()
+                remoteCliVersionBadge(for: host, localCliVersion: localCliVersion)
+
+                Spacer(minLength: 4)
 
                 if state.busyTarget == host.host || state.busyTarget == "ALL" {
                     ProgressView().controlSize(.small)
                 } else if !state.accounts.isEmpty {
-                    TimelineView(.periodic(from: .now, by: 60)) { context in
-                        Menu {
-                            ForEach(switchMenuAccounts) { acct in
-                                Button {
-                                    Task { await state.switchHost(host.host, to: acct.alias) }
-                                } label: {
-                                    let labelText = switchMenuLabel(
-                                        for: acct,
-                                        quota: state.quotaByAlias[acct.alias],
-                                        now: context.date,
-                                        privacyMode: state.privacyMode
-                                    )
-                                    if host.activeEmail?.lowercased() == acct.email.lowercased() && host.rtHash == acct.rtHash {
-                                        Label(labelText, systemImage: "checkmark")
-                                    } else {
-                                        Text(labelText)
-                                    }
+                    Menu {
+                        ForEach(menuAccounts) { acct in
+                            Button {
+                                Task { await state.switchHost(host.host, to: acct.alias) }
+                            } label: {
+                                let labelText = switchMenuLabel(
+                                    for: acct,
+                                    quota: state.quotaByAlias[acct.alias],
+                                    now: now,
+                                    privacyMode: state.privacyMode,
+                                    language: state.language
+                                )
+                                if host.activeEmail?.lowercased() == acct.email.lowercased() && host.rtHash == acct.rtHash {
+                                    Label(labelText, systemImage: "checkmark")
+                                } else {
+                                    Text(labelText)
                                 }
                             }
-                        } label: {
-                            Text(l10n.switchButton)
-                                .font(.caption)
                         }
-                        .menuStyle(.borderlessButton)
-                        .fixedSize()
+                    } label: {
+                        Text(l10n.switchButton)
+                            .font(.caption)
                     }
+                    .menuStyle(.borderlessButton)
+                    .fixedSize()
+                    .disabled(state.busyTarget != nil)
                 }
             }
 
@@ -435,15 +514,24 @@ struct PopoverRootView: View {
                             .font(.caption2)
                             .foregroundStyle(.secondary)
                             .fixedSize(horizontal: false, vertical: true)
-                    } else {
+                    } else if let savedAlias = host.savedAlias, !savedAlias.isEmpty {
                         Button(l10n.reopenApp) {
-                            let targetAcct = host.savedAlias ?? host.activeEmail ?? (state.accounts.first?.alias ?? "")
-                            guard !targetAcct.isEmpty else { return }
-                            Task { await state.reopenLocalAntigravityApp(forAccount: targetAcct) }
+                            Task { await state.reopenLocalAntigravityApp(forAccount: savedAlias) }
                         }
                         .buttonStyle(.bordered)
                         .controlSize(.mini)
                         .disabled(state.busyTarget != nil)
+                    } else {
+                        HStack(spacing: 6) {
+                            Button(l10n.reopenApp) {}
+                                .buttonStyle(.bordered)
+                                .controlSize(.mini)
+                                .disabled(true)
+                            Text(l10n.saveBeforeReopenNotice)
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
                     }
                 }
             }
@@ -572,7 +660,8 @@ struct PopoverRootView: View {
     }
 
     private var accountsTab: some View {
-        VStack(spacing: 8) {
+        let displayedAccounts = sortedAccounts
+        return VStack(spacing: 8) {
             DisclosureGroup(isExpanded: $form.showAddAccount) {
                 VStack(alignment: .leading, spacing: 6) {
                     Text(l10n.addAccountDesc)
@@ -603,117 +692,121 @@ struct PopoverRootView: View {
             .padding(9)
             .background(cardBackground)
 
-            if !state.accounts.isEmpty {
-                let summary = state.accountGroupSummary
-                // Row 1: Compact Group Summary Bar + Quota Freshness
-                HStack(spacing: 6) {
-                    Text(l10n.groupSummaryLine(summary))
-                        .font(.caption2.weight(.medium))
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.88)
-                    Spacer(minLength: 4)
-                    if let qUpdated = state.quotaUpdated {
-                        Text(qUpdated, style: .relative)
-                            .font(.caption2)
-                            .foregroundStyle(.tertiary)
-                            .lineLimit(1)
-                            .fixedSize()
-                    } else {
-                        Text(l10n.notFetched)
-                            .font(.caption2)
-                            .foregroundStyle(.tertiary)
-                            .lineLimit(1)
-                            .fixedSize()
-                    }
-                }
-                .padding(.horizontal, 8)
-                .padding(.vertical, 5)
-                .background(
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .fill(Color.primary.opacity(0.04))
-                )
+            TimelineView(.periodic(from: .now, by: 60)) { context in
+                VStack(spacing: 8) {
+                    if !state.accounts.isEmpty {
+                        let summary = state.accountGroupSummary
+                        // Row 1: Compact Group Summary Bar + Quota Freshness (minute-level via 60s TimelineView)
+                        HStack(spacing: 6) {
+                            Text(l10n.groupSummaryLine(summary))
+                                .font(.caption2.weight(.medium))
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.88)
+                            Spacer(minLength: 4)
+                            if let qUpdated = state.quotaUpdated {
+                                Text(formatRelativeMinutes(since: qUpdated, now: context.date, language: state.language))
+                                    .font(.caption2)
+                                    .foregroundStyle(.tertiary)
+                                    .lineLimit(1)
+                                    .fixedSize()
+                            } else {
+                                Text(l10n.notFetched)
+                                    .font(.caption2)
+                                    .foregroundStyle(.tertiary)
+                                    .lineLimit(1)
+                                    .fixedSize()
+                            }
+                        }
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 5)
+                        .background(
+                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                .fill(Color.primary.opacity(0.04))
+                        )
 
-                // Row 2: Live Search + Compact W / 5h / All Window Focus
-                HStack(spacing: 6) {
-                    HStack(spacing: 5) {
-                        Image(systemName: "magnifyingglass")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                        TextField(l10n.searchPlaceholder, text: $form.searchQuery)
-                            .textFieldStyle(.plain)
-                            .font(.caption)
-                        if !form.searchQuery.isEmpty {
-                            Button {
-                                form.searchQuery = ""
-                            } label: {
-                                Image(systemName: "xmark.circle.fill")
+                        // Row 2: Live Search + Compact W / 5h / All Window Focus
+                        HStack(spacing: 6) {
+                            HStack(spacing: 5) {
+                                Image(systemName: "magnifyingglass")
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
+                                TextField(l10n.searchPlaceholder, text: $form.searchQuery)
+                                    .textFieldStyle(.plain)
+                                    .font(.caption)
+                                if !form.searchQuery.isEmpty {
+                                    Button {
+                                        form.searchQuery = ""
+                                    } label: {
+                                        Image(systemName: "xmark.circle.fill")
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    .buttonStyle(.borderless)
+                                }
                             }
-                            .buttonStyle(.borderless)
-                        }
-                    }
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 4)
-                    .background(
-                        RoundedRectangle(cornerRadius: 7, style: .continuous)
-                            .fill(Color.primary.opacity(0.05))
-                    )
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 4)
+                            .background(
+                                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                    .fill(Color.primary.opacity(0.05))
+                            )
 
-                    HStack(spacing: 2) {
-                        ForEach(QuotaWindowFocus.allCases) { focus in
-                            Button {
-                                state.quotaWindowFocus = focus
-                            } label: {
-                                Text(focus.shortLabel)
-                                    .font(.caption2.weight(state.quotaWindowFocus == focus ? .semibold : .regular))
-                                    .lineLimit(1)
-                                    .padding(.horizontal, 6)
-                                    .padding(.vertical, 3)
-                                    .background(
-                                        RoundedRectangle(cornerRadius: 5, style: .continuous)
-                                            .fill(state.quotaWindowFocus == focus ? Color.accentColor.opacity(0.85) : Color.clear)
-                                    )
-                                    .foregroundStyle(state.quotaWindowFocus == focus ? Color.white : .secondary)
+                            HStack(spacing: 2) {
+                                ForEach(QuotaWindowFocus.allCases) { focus in
+                                    Button {
+                                        state.quotaWindowFocus = focus
+                                    } label: {
+                                        Text(focus.shortLabel)
+                                            .font(.caption2.weight(state.quotaWindowFocus == focus ? .semibold : .regular))
+                                            .lineLimit(1)
+                                            .padding(.horizontal, 6)
+                                            .padding(.vertical, 3)
+                                            .background(
+                                                RoundedRectangle(cornerRadius: 5, style: .continuous)
+                                                    .fill(state.quotaWindowFocus == focus ? Color.accentColor.opacity(0.85) : Color.clear)
+                                            )
+                                            .foregroundStyle(state.quotaWindowFocus == focus ? Color.white : .secondary)
+                                    }
+                                    .buttonStyle(.borderless)
+                                    .fixedSize()
+                                }
                             }
-                            .buttonStyle(.borderless)
+                            .padding(2)
+                            .background(
+                                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                    .fill(Color.primary.opacity(0.05))
+                            )
                             .fixedSize()
                         }
+
+                        // Row 3: Clean single-line Toolbar (Pro First · Ready (N) · Sort Menu · Refresh)
+                        accountsToolbarRow(readyCount: summary.readyCount)
                     }
-                    .padding(2)
-                    .background(
-                        RoundedRectangle(cornerRadius: 7, style: .continuous)
-                            .fill(Color.primary.opacity(0.05))
-                    )
-                    .fixedSize()
-                }
 
-                // Row 3: Clean single-line Toolbar (Pro First · Ready (N) · Sort Menu · Refresh)
-                accountsToolbarRow(readyCount: summary.readyCount)
-            }
-
-            if state.accounts.isEmpty {
-                Spacer()
-                ContentUnavailableView(
-                    l10n.noSavedAccountsTitle,
-                    systemImage: "person.crop.circle.badge.plus",
-                    description: Text(l10n.noSavedAccountsDesc)
-                )
-                Spacer()
-            } else if sortedAccounts.isEmpty {
-                Spacer()
-                ContentUnavailableView(
-                    l10n.noMatchingAccountsTitle,
-                    systemImage: "magnifyingglass",
-                    description: Text(l10n.noMatchingAccountsDesc)
-                )
-                Spacer()
-            } else {
-                ScrollView {
-                    LazyVStack(spacing: 6) {
-                        ForEach(sortedAccounts) { acct in
-                            accountCard(acct)
+                    if state.accounts.isEmpty {
+                        Spacer()
+                        ContentUnavailableView(
+                            l10n.noSavedAccountsTitle,
+                            systemImage: "person.crop.circle.badge.plus",
+                            description: Text(l10n.noSavedAccountsDesc)
+                        )
+                        Spacer()
+                    } else if displayedAccounts.isEmpty {
+                        Spacer()
+                        ContentUnavailableView(
+                            l10n.noMatchingAccountsTitle,
+                            systemImage: "magnifyingglass",
+                            description: Text(l10n.noMatchingAccountsDesc)
+                        )
+                        Spacer()
+                    } else {
+                        ScrollView {
+                            LazyVStack(spacing: 6) {
+                                ForEach(displayedAccounts) { acct in
+                                    accountCard(acct, now: context.date)
+                                }
+                            }
                         }
                     }
                 }
@@ -801,7 +894,7 @@ struct PopoverRootView: View {
         .padding(.horizontal, 2)
     }
 
-    private func accountCard(_ acct: AccountItem) -> some View {
+    private func accountCard(_ acct: AccountItem, now: Date) -> some View {
         let quota = state.quotaByAlias[acct.alias]
         let tier = effectiveTier(account: acct, quota: quota)
         let tierStyle = tierBadgeColors(tier)
@@ -941,10 +1034,8 @@ struct PopoverRootView: View {
                 .padding(.leading, 20)
             }
 
-            TimelineView(.periodic(from: .now, by: 60)) { context in
-                accountQuotaView(alias: acct.alias, now: context.date)
-            }
-            .padding(.leading, 20)
+            accountQuotaView(alias: acct.alias, now: now)
+                .padding(.leading, 20)
         }
         .padding(8)
         .background(cardBackground)
@@ -1173,9 +1264,34 @@ struct PopoverRootView: View {
                 .padding()
                 Spacer()
             } else if let report = state.statsReport {
-                let showHostBreakdown = state.statsScope == .allHosts
+                let reportIsAllHosts = report.scope == StatsScope.allHosts.cliValue
+                let reportWindow = StatsWindow(rawValue: report.days) ?? .all
+                let showHostBreakdown = reportIsAllHosts
                     && !report.hosts.isEmpty
                     && (report.hosts.count > 1 || report.hosts.contains { $0.status != "ok" })
+
+                if let err = state.statsError {
+                    HStack(spacing: 6) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .font(.caption)
+                            .foregroundStyle(.orange)
+                        Text(err)
+                            .font(.caption2)
+                            .lineLimit(2)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        Button(l10n.statsRetry) {
+                            Task { await state.loadLocalStats(force: true) }
+                        }
+                        .controlSize(.mini)
+                        .disabled(state.statsLoading)
+                    }
+                    .padding(7)
+                    .background(
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .fill(Color.orange.opacity(0.12))
+                    )
+                }
+
                 if report.generationsCount == 0 && report.models.isEmpty && !showHostBreakdown {
                     Spacer()
                     ContentUnavailableView(
@@ -1201,7 +1317,7 @@ struct PopoverRootView: View {
                                 statMetricCard(
                                     title: l10n.statsMedianTtft,
                                     value: report.medianTtftMs.map(formatDurationMs) ?? "–",
-                                    subtitle: l10n.statsWindowLabel(state.statsWindow)
+                                    subtitle: l10n.statsWindowLabel(reportWindow)
                                 )
                                 statMetricCard(
                                     title: l10n.statsMedianSpeed,
@@ -1300,7 +1416,7 @@ struct PopoverRootView: View {
                                 .background(cardBackground)
                             }
 
-                            Text(l10n.statsFooterNote(allHosts: state.statsScope == .allHosts))
+                            Text(l10n.statsFooterNote(allHosts: reportIsAllHosts))
                                 .font(.caption2)
                                 .foregroundStyle(.secondary)
                                 .fixedSize(horizontal: false, vertical: true)

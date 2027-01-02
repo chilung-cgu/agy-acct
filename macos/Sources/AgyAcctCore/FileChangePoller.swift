@@ -90,6 +90,11 @@ public final class FileChangePoller {
         pollTask = nil
     }
 
+    /// Refresh stored fingerprints without firing `onChange` (suppresses self-triggered reloads).
+    public func syncSnapshots() {
+        snapshots = captureAll()
+    }
+
     public func checkOnce() {
         let current = captureAll()
         var changed: Set<WatchedFileKind> = []

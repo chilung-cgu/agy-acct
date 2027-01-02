@@ -311,15 +311,15 @@ agy-acct stats --all-hosts --days all --json
 ### Four Focused Tabs
 
 - **Hosts**:
-  - Honest split status per host: credential written state vs live client verification (**`Hub Verified`** / **`Unconfirmed`**).
+  - Honest split status per host: credential written state vs live client verification (**`Hub Verified`** / **`Unconfirmed`**), plus zero-extra-SSH remote CLI version indicators (`vX.Y.Z` or orange `Needs sync` badge when outdated).
   - **`Busy`** guard pill when active AI trajectories are running (`client_busy`), preventing accidental restarts of live agent sessions.
-  - Honest `reopen_status` feedback (e.g., restarted, busy-skipped, quit timeout/failure) instead of assuming every reopen succeeded.
+  - Honest `reopen_status` feedback (e.g., restarted, busy-skipped, quit timeout/failure) preserved across follow-up refreshes, with fast single-host scoped refreshes on individual host switches.
   - **Switch** menu ordered by your chosen sort mode (without hiding non-Ready accounts), displaying paid tier badges (`[Pro]`/`[Ultra]`), compact quota percentages, and Gemini weekly reset countdowns.
 - **Accounts**:
   - Compact **Group Summary** bar (`Pro · Free · Ready · Avg W%`) and **live search** across alias, email, and note.
   - Toolbar controls: persisted **`Pro First`** toggle (default ON), **`Ready (N)`** filter pill, sort mode menu, and manual refresh.
   - Account cards with **`PRO`** / **`ULTRA`** / **`FREE`** and **`PAUSED`** badges, inline notes, and a quick **`...`** menu to edit Note, Pause/Enable, or set Tier (`Auto` / `Pro` / `Ultra` / `Free`).
-  - Lightweight file-watch auto-refresh while the panel is open (watches `quota.json` and `.meta.json`, stops immediately when closed).
+  - Lightweight architecture: unmounts SwiftUI timers and visual effects completely when closed (zero idle CPU burn), suppresses self-triggered file-watch reloads, and watches `quota.json`/`.meta.json` only while open.
 - **Stats**:
   - On-demand offline dashboard supporting **Local / All Hosts** toggle (persisted, default **All Hosts**) and `7d` / `30d` / `All` windows, showing total tokens, cache hit rate %, median TTFT ms, median tok/s, a compact **Per-Host Breakdown** card (`OK` / `Cached` / `Offline` / `Needs Sync`), and per-model breakdown. Never runs until you open the **Stats** tab.
 - **Settings**:

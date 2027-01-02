@@ -36,6 +36,7 @@ public final class AppState {
         }
     }
     public var statsReport: LocalStatsReport? = nil
+    public var statsUpdatedAt: Date? = nil
     public var statsLoading: Bool = false
     public var statsError: String? = nil
 
@@ -90,6 +91,7 @@ public final class AppState {
 
     public let cliPath: String?
     public let isInsideAgentSession: Bool
+    public var onLocalFilesMutated: (() -> Void)? = nil
 
     private let runner: CLIRunner?
     private let preferences: PreferencesStore
@@ -98,6 +100,7 @@ public final class AppState {
     private var accountsVersion: UInt64 = 0
     private var metaMutationVersion: UInt64 = 0
     private var statsRequestID: UInt64 = 0
+    private var bannerFromRefresh: Bool = false
 
     public init(
         cliPath: String? = CLIRunner.discoverCLIPath(),
@@ -171,10 +174,21 @@ public final class AppState {
             let nextTier: AccountTier
             let nextLabel: String
             let nextSource: String
-            if acct.tier != .unknown || qSrc == "manual" || aSrc == "manual" {
+            if aSrc == "manual" || qSrc == "manual" {
                 nextTier = acct.tier
                 nextLabel = acct.tierLabel
                 nextSource = acct.tierSource
+            } else if acct.tier != .unknown {
+                let resolved = effectiveTier(account: acct, quota: existing)
+                if resolved == acct.tier {
+                    nextTier = acct.tier
+                    nextLabel = acct.tierLabel
+                    nextSource = acct.tierSource
+                } else {
+                    nextTier = existing.tier
+                    nextLabel = existing.tierLabel
+                    nextSource = existing.tierSource
+                }
             } else {
                 nextTier = existing.tier
                 nextLabel = existing.tierLabel
@@ -200,13 +214,30 @@ public final class AppState {
         for idx in updated.indices {
             let acct = updated[idx]
             guard let q = byAlias[acct.alias] else { continue }
+            let aSrc = acct.tierSource.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let qSrc = q.tierSource.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             let nextTier: AccountTier
             let nextLabel: String
             let nextSource: String
-            if q.tier != .unknown {
-                nextTier = q.tier
-                nextLabel = q.tierLabel
-                nextSource = q.tierSource
+            if aSrc == "manual" && acct.tier != .unknown {
+                nextTier = acct.tier
+                nextLabel = acct.tierLabel
+                nextSource = acct.tierSource
+            } else if q.stale && acct.tier != .unknown {
+                nextTier = acct.tier
+                nextLabel = acct.tierLabel
+                nextSource = acct.tierSource
+            } else if q.tier != .unknown && qSrc != "manual" {
+                let resolved = effectiveTier(account: acct, quota: q)
+                if resolved == q.tier {
+                    nextTier = q.tier
+                    nextLabel = q.tierLabel
+                    nextSource = q.tierSource
+                } else {
+                    nextTier = acct.tier
+                    nextLabel = acct.tierLabel
+                    nextSource = acct.tierSource
+                }
             } else {
                 nextTier = acct.tier
                 nextLabel = acct.tierLabel
@@ -216,8 +247,8 @@ public final class AppState {
                 tier: nextTier,
                 tierLabel: nextLabel,
                 tierSource: nextSource,
-                note: q.note,
-                disabled: q.disabled
+                note: q.stale ? acct.note : q.note,
+                disabled: q.stale ? acct.disabled : q.disabled
             )
             if reconciled != acct {
                 updated[idx] = reconciled
@@ -231,15 +262,23 @@ public final class AppState {
         return changed
     }
 
+    private func setBanner(_ message: String, isError: Bool, fromRefresh: Bool = false) {
+        bannerMessage = message
+        bannerIsError = isError
+        bannerFromRefresh = fromRefresh
+    }
+
     public func clearBanner() {
         bannerMessage = nil
         bannerIsError = false
+        bannerFromRefresh = false
     }
 
-    public func refreshAll() async {
+    public func refreshAll(preserveBanner: Bool = false) async {
         guard let runner else {
-            bannerMessage = CLIError.cliNotFound.localizedDescription
-            bannerIsError = true
+            if !preserveBanner {
+                setBanner(CLIError.cliNotFound.localizedDescription, isError: true, fromRefresh: true)
+            }
             return
         }
         refreshGeneration &+= 1
@@ -251,7 +290,7 @@ public final class AppState {
             isLoading = inFlightRefreshes > 0
         }
 
-        let startAccountsVersion = accountsVersion
+        let startMetaVersion = metaMutationVersion
         do {
             async let acctsTask = runner.listAccounts()
             async let hostsTask = runner.listHosts()
@@ -259,7 +298,7 @@ public final class AppState {
 
             let (newAccounts, newHostsResp) = try await (acctsTask, hostsTask)
             if gen == refreshGeneration {
-                if accountsVersion == startAccountsVersion || accounts.isEmpty {
+                if metaMutationVersion == startMetaVersion || accounts.isEmpty {
                     accounts = newAccounts
                     accountsVersion &+= 1
                     reconcileQuotaMetadata(from: newAccounts)
@@ -273,27 +312,79 @@ public final class AppState {
             guard gen == refreshGeneration else { return }
             hostStatuses = mergeHostStatuses(previous: hostStatuses, incoming: rawStatuses)
             lastUpdated = Date()
+            onLocalFilesMutated?()
 
-            let unreachableCount = hostStatuses.filter { !$0.reachable }.count
-            if unreachableCount > 0 {
-                bannerMessage = "\(unreachableCount) host(s) unreachable; showing last known account state."
-                bannerIsError = true
-            } else if bannerIsError {
-                clearBanner()
+            if !preserveBanner {
+                let unreachableCount = hostStatuses.filter { !$0.reachable }.count
+                if unreachableCount > 0 {
+                    setBanner(l10n.bannerHostsUnreachable(unreachableCount), isError: true, fromRefresh: true)
+                } else if bannerFromRefresh {
+                    clearBanner()
+                }
             }
         } catch {
             guard gen == refreshGeneration else { return }
             // Preserve previously displayed state on refresh error.
-            bannerMessage = error.localizedDescription
-            bannerIsError = true
+            if !preserveBanner {
+                setBanner(error.localizedDescription, isError: true, fromRefresh: true)
+            }
+        }
+    }
+
+    public func refreshAccountsOnly() async {
+        guard let runner else { return }
+        let startMetaVersion = metaMutationVersion
+        do {
+            let newAccounts = try await runner.listAccounts()
+            if metaMutationVersion == startMetaVersion || accounts.isEmpty {
+                accounts = newAccounts
+                accountsVersion &+= 1
+                reconcileQuotaMetadata(from: newAccounts)
+            }
+            onLocalFilesMutated?()
+        } catch {
+            // Keep existing accounts on background watch error.
+        }
+    }
+
+    private func refreshSingleHost(_ host: String) async {
+        guard let runner else { return }
+        if hostStatuses.isEmpty {
+            await refreshAll(preserveBanner: true)
+            return
+        }
+        let startMetaVersion = metaMutationVersion
+        do {
+            async let acctsTask = runner.listAccounts()
+            async let statusTask = runner.allStatus(hosts: [host])
+            let (newAccounts, updatedRows) = try await (acctsTask, statusTask)
+            if metaMutationVersion == startMetaVersion || accounts.isEmpty {
+                accounts = newAccounts
+                accountsVersion &+= 1
+                reconcileQuotaMetadata(from: newAccounts)
+            }
+            let mergedUpdated = mergeHostStatuses(previous: hostStatuses, incoming: updatedRows)
+            var nextStatuses = hostStatuses
+            for row in mergedUpdated {
+                if let idx = nextStatuses.firstIndex(where: { $0.host == row.host }) {
+                    nextStatuses[idx] = row
+                } else {
+                    nextStatuses.append(row)
+                }
+            }
+            hostStatuses = nextStatuses
+            lastUpdated = Date()
+            onLocalFilesMutated?()
+        } catch {
+            // Preserve operation banner and existing hostStatuses on scoped refresh error.
         }
     }
 
     public func handleWatchedChanges(_ changed: Set<WatchedFileKind>) async {
-        if changed.contains(.meta), !isLoading {
-            await refreshAll()
+        if changed.contains(.meta), !isLoading, busyTarget == nil {
+            await refreshAccountsOnly()
         }
-        if changed.contains(.quota), !quotaLoading {
+        if changed.contains(.quota), !quotaLoading, busyTarget == nil {
             await refreshQuota(force: false)
         }
     }
@@ -305,20 +396,17 @@ public final class AppState {
 
         do {
             let results = try await runner.switchHosts(assignments: ["\(host)=\(alias)"])
+            onLocalFilesMutated?()
             if let failed = results.first(where: { !$0.ok }) {
-                bannerMessage = "[\(failed.host)] \(failed.detail)"
-                bannerIsError = true
+                setBanner("[\(failed.host)] \(failed.detail)", isError: true)
             } else if let first = results.first, let reopen = first.reopenStatus, reopen != "not-requested" && reopen != "restarted" && reopen != "not-running" {
-                bannerMessage = "[\(first.host)] \(first.detail.isEmpty ? reopen : first.detail)"
-                bannerIsError = true
+                setBanner("[\(first.host)] \(first.detail.isEmpty ? reopen : first.detail)", isError: true)
             } else {
-                bannerMessage = "Switched \(host) to \(alias)."
-                bannerIsError = false
+                setBanner(l10n.bannerSwitchedHost(host, to: alias), isError: false)
             }
-            await refreshAll()
+            await refreshSingleHost(host)
         } catch {
-            bannerMessage = error.localizedDescription
-            bannerIsError = true
+            setBanner(error.localizedDescription, isError: true)
         }
     }
 
@@ -329,18 +417,16 @@ public final class AppState {
 
         do {
             let results = try await runner.switchHosts(assignments: [alias])
+            onLocalFilesMutated?()
             let failures = results.filter { !$0.ok }
             if failures.isEmpty {
-                bannerMessage = "Switched \(results.count) host(s) to \(alias)."
-                bannerIsError = false
+                setBanner(l10n.bannerSwitchedAllHosts(results.count, to: alias), isError: false)
             } else {
-                bannerMessage = failures.map { "[\($0.host)] \($0.detail)" }.joined(separator: "; ")
-                bannerIsError = true
+                setBanner(failures.map { "[\($0.host)] \($0.detail)" }.joined(separator: "; "), isError: true)
             }
-            await refreshAll()
+            await refreshAll(preserveBanner: true)
         } catch {
-            bannerMessage = error.localizedDescription
-            bannerIsError = true
+            setBanner(error.localizedDescription, isError: true)
         }
     }
 
@@ -351,25 +437,21 @@ public final class AppState {
 
         do {
             _ = try await runner.sync(withScript: withScript)
-            bannerMessage = withScript ? "Synced script and accounts to remote hosts." : "Synced accounts to remote hosts."
-            bannerIsError = false
-            await refreshAll()
+            setBanner(l10n.bannerSynced(withScript: withScript), isError: false)
+            await refreshAll(preserveBanner: true)
         } catch {
-            bannerMessage = error.localizedDescription
-            bannerIsError = true
+            setBanner(error.localizedDescription, isError: true)
         }
     }
 
     public func reopenLocalAntigravityApp(forAccount account: String) async {
         guard let runner else { return }
         if isInsideAgentSession {
-            bannerMessage = l10n.agentSessionNotice
-            bannerIsError = true
+            setBanner(l10n.agentSessionNotice, isError: true)
             return
         }
         if let localHost = hostStatuses.first(where: { $0.sshTarget == nil }), localHost.clientBusy {
-            bannerMessage = l10n.busyReopenNotice(localHost.activeTrajectories)
-            bannerIsError = true
+            setBanner(l10n.busyReopenNotice(localHost.activeTrajectories), isError: true)
             return
         }
         busyTarget = selfHostName
@@ -377,13 +459,12 @@ public final class AppState {
 
         do {
             let result = try await runner.reopenLocalAppJSON(account: account)
+            onLocalFilesMutated?()
             let formatted = l10n.reopenStatusMessage(result)
-            bannerMessage = formatted.text
-            bannerIsError = formatted.isError
-            await refreshAll()
+            setBanner(formatted.text, isError: formatted.isError)
+            await refreshSingleHost(selfHostName)
         } catch {
-            bannerMessage = error.localizedDescription
-            bannerIsError = true
+            setBanner(error.localizedDescription, isError: true)
         }
     }
 
@@ -399,6 +480,7 @@ public final class AppState {
 
         do {
             let meta = try await runner.updateMeta(alias: alias, note: note, disabled: disabled, tier: tier)
+            onLocalFilesMutated?()
             var foundAccount = false
             if let idx = accounts.firstIndex(where: { $0.alias == alias }) {
                 accounts[idx] = accounts[idx].reconcilingMetadata(
@@ -421,19 +503,17 @@ public final class AppState {
             }
             accountsVersion &+= 1
             metaMutationVersion &+= 1
-            bannerMessage = language == .zhHant ? "已更新 \(alias) 設定。" : "Updated settings for \(alias)."
-            bannerIsError = false
+            setBanner(language == .zhHant ? "已更新 \(alias) 設定。" : "Updated settings for \(alias).", isError: false)
             if !foundAccount {
-                let expectedVer = accountsVersion
-                if let refreshed = try? await runner.listAccounts(), accountsVersion == expectedVer {
+                let expectedVer = metaMutationVersion
+                if let refreshed = try? await runner.listAccounts(), metaMutationVersion == expectedVer {
                     accounts = refreshed
                     accountsVersion &+= 1
                     reconcileQuotaMetadata(from: refreshed)
                 }
             }
         } catch {
-            bannerMessage = error.localizedDescription
-            bannerIsError = true
+            setBanner(error.localizedDescription, isError: true)
         }
     }
 
@@ -441,13 +521,14 @@ public final class AppState {
         guard let runner else { return }
         do {
             _ = try await runner.exportConfig(outputPath: path)
-            bannerMessage = language == .zhHant
-                ? "已匯出非機密設定至 \((path as NSString).lastPathComponent)。"
-                : "Exported non-secret config to \((path as NSString).lastPathComponent)."
-            bannerIsError = false
+            setBanner(
+                language == .zhHant
+                    ? "已匯出非機密設定至 \((path as NSString).lastPathComponent)。"
+                    : "Exported non-secret config to \((path as NSString).lastPathComponent).",
+                isError: false
+            )
         } catch {
-            bannerMessage = error.localizedDescription
-            bannerIsError = true
+            setBanner(error.localizedDescription, isError: true)
         }
     }
 
@@ -455,14 +536,17 @@ public final class AppState {
         guard let runner else { return }
         do {
             _ = try await runner.importConfig(inputPath: path)
-            bannerMessage = language == .zhHant
-                ? "已匯入設定：\((path as NSString).lastPathComponent)。"
-                : "Imported config from \((path as NSString).lastPathComponent)."
-            bannerIsError = false
-            await refreshAll()
+            metaMutationVersion &+= 1
+            onLocalFilesMutated?()
+            setBanner(
+                language == .zhHant
+                    ? "已匯入設定：\((path as NSString).lastPathComponent)。"
+                    : "Imported config from \((path as NSString).lastPathComponent).",
+                isError: false
+            )
+            await refreshAll(preserveBanner: true)
         } catch {
-            bannerMessage = error.localizedDescription
-            bannerIsError = true
+            setBanner(error.localizedDescription, isError: true)
         }
     }
 
@@ -501,6 +585,7 @@ public final class AppState {
             let report = try await runner.localStats(days: targetWindow, allHosts: targetScope == .allHosts)
             guard reqID == statsRequestID else { return }
             statsReport = report
+            statsUpdatedAt = Date()
             statsLoading = false
         } catch {
             guard reqID == statsRequestID else { return }
@@ -516,12 +601,12 @@ public final class AppState {
 
         do {
             let res = try await runner.saveActiveCredential(alias: alias)
-            bannerMessage = "Updated saved token for \(res.alias) (\(res.rtHash))."
-            bannerIsError = false
-            await refreshAll()
+            metaMutationVersion &+= 1
+            onLocalFilesMutated?()
+            setBanner(l10n.bannerSavedToken(alias: res.alias, rtHash: res.rtHash), isError: false)
+            await refreshSingleHost(selfHostName)
         } catch {
-            bannerMessage = error.localizedDescription
-            bannerIsError = true
+            setBanner(error.localizedDescription, isError: true)
         }
     }
 
@@ -529,17 +614,14 @@ public final class AppState {
         guard let runner else { return }
         let cleaned = alias.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleaned.isEmpty else {
-            bannerMessage = "Enter an alias name first (e.g. work or personal)."
-            bannerIsError = true
+            setBanner(l10n.bannerEnterAliasFirst, isError: true)
             return
         }
         do {
             try await runner.launchAddAccountInTerminal(alias: cleaned, restorePrev: restorePrev)
-            bannerMessage = "Opened Terminal for official OAuth sign-in (`\(cleaned)`). Click Refresh after signing in."
-            bannerIsError = false
+            setBanner(l10n.bannerOpenedTerminalSignIn(cleaned), isError: false)
         } catch {
-            bannerMessage = error.localizedDescription
-            bannerIsError = true
+            setBanner(error.localizedDescription, isError: true)
         }
     }
 
@@ -550,16 +632,15 @@ public final class AppState {
 
         do {
             try await runner.removeAccount(exact: alias, allHosts: allHosts)
+            onLocalFilesMutated?()
             quotaByAlias.removeValue(forKey: alias)
             accounts.removeAll { $0.alias == alias }
             accountsVersion &+= 1
             metaMutationVersion &+= 1
-            bannerMessage = "Removed saved account \(alias)."
-            bannerIsError = false
-            await refreshAll()
+            setBanner(l10n.bannerRemovedAccount(alias), isError: false)
+            await refreshAll(preserveBanner: true)
         } catch {
-            bannerMessage = error.localizedDescription
-            bannerIsError = true
+            setBanner(error.localizedDescription, isError: true)
         }
     }
 
@@ -568,8 +649,7 @@ public final class AppState {
         do {
             sshCandidates = try await runner.scanSshHosts()
         } catch {
-            bannerMessage = error.localizedDescription
-            bannerIsError = true
+            setBanner(error.localizedDescription, isError: true)
         }
     }
 
@@ -577,19 +657,16 @@ public final class AppState {
         guard let runner else { return }
         let cleaned = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleaned.isEmpty else {
-            bannerMessage = "Enter a host name first."
-            bannerIsError = true
+            setBanner(l10n.bannerEnterHostNameFirst, isError: true)
             return
         }
         do {
             try await runner.addHost(name: cleaned, sshTarget: sshTarget)
-            bannerMessage = "Added host \(cleaned)."
-            bannerIsError = false
+            setBanner(l10n.bannerAddedHost(cleaned), isError: false)
             await scanSsh()
-            await refreshAll()
+            await refreshAll(preserveBanner: true)
         } catch {
-            bannerMessage = error.localizedDescription
-            bannerIsError = true
+            setBanner(error.localizedDescription, isError: true)
         }
     }
 
@@ -597,13 +674,11 @@ public final class AppState {
         guard let runner else { return }
         do {
             try await runner.removeHost(name: name)
-            bannerMessage = "Removed host \(name)."
-            bannerIsError = false
+            setBanner(l10n.bannerRemovedHost(name), isError: false)
             await scanSsh()
-            await refreshAll()
+            await refreshAll(preserveBanner: true)
         } catch {
-            bannerMessage = error.localizedDescription
-            bannerIsError = true
+            setBanner(error.localizedDescription, isError: true)
         }
     }
 
@@ -615,6 +690,7 @@ public final class AppState {
         let startMetaVersion = metaMutationVersion
         do {
             let report = try await runner.quota(refresh: force)
+            onLocalFilesMutated?()
             var next: [String: AccountQuota] = [:]
             for acct in report.accounts {
                 next[acct.alias] = acct
@@ -634,8 +710,7 @@ public final class AppState {
             }
             quotaUpdated = Date()
         } catch {
-            bannerMessage = error.localizedDescription
-            bannerIsError = true
+            setBanner(error.localizedDescription, isError: true)
         }
     }
 
@@ -651,17 +726,14 @@ public final class AppState {
             preferences.set(Date(), forKey: Self.lastUpdateCheckKey)
             if manual {
                 if UpdateChecker.isNewer(info.tag, than: appVersion) {
-                    bannerMessage = "Update available: \(info.tag)"
-                    bannerIsError = false
+                    setBanner(l10n.bannerUpdateAvailable(info.tag), isError: false)
                 } else {
-                    bannerMessage = "You're on the latest version (v\(appVersion))"
-                    bannerIsError = false
+                    setBanner(l10n.bannerOnLatestVersion(appVersion), isError: false)
                 }
             }
         } catch {
             if manual {
-                bannerMessage = error.localizedDescription
-                bannerIsError = true
+                setBanner(error.localizedDescription, isError: true)
             }
         }
     }

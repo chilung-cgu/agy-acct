@@ -63,6 +63,10 @@ final class MenuBarController: NSObject {
         }
         super.init()
 
+        state.onLocalFilesMutated = { [weak filePoller] in
+            filePoller?.syncSnapshots()
+        }
+
         if let button = statusItem.button {
             let img = NSImage(systemSymbolName: "person.2.circle.fill", accessibilityDescription: "AgyAcct")
             img?.isTemplate = true
@@ -102,6 +106,7 @@ final class MenuBarController: NSObject {
 
     func openPanel() {
         positionPanelBelowStatusItem()
+        form.isPanelVisible = true
         panel.makeKeyAndOrderFront(nil)
         installEventMonitors()
         filePoller.start()
@@ -112,8 +117,14 @@ final class MenuBarController: NSObject {
             await state.refreshQuota(force: false)
         }
         if form.selectedTab == .stats {
-            Task {
-                await state.loadLocalStats(force: true)
+            let isFresh = state.statsReport != nil
+                && state.statsReport?.days == state.statsWindow.cliValue
+                && state.statsReport?.scope == state.statsScope.cliValue
+                && (state.statsUpdatedAt.map { Date().timeIntervalSince($0) < 60 } ?? false)
+            if !isFresh {
+                Task {
+                    await state.loadLocalStats(force: true)
+                }
             }
         }
         Task {
@@ -125,6 +136,7 @@ final class MenuBarController: NSObject {
         filePoller.stop()
         removeEventMonitors()
         panel.orderOut(nil)
+        form.isPanelVisible = false
     }
 
     private func shouldIgnoreAutoClose() -> Bool {

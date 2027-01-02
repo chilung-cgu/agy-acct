@@ -94,6 +94,7 @@ public struct L10n: Sendable {
     public var subtitleDefault: String { zh ? "Antigravity 帳號切換工具" : "Antigravity Switcher" }
     public func subtitleUpdated(_ time: String) -> String { zh ? "更新於 \(time)" : "Updated \(time)" }
     public func updateBadge(_ tag: String) -> String { zh ? "有更新 \(tag)" : "Update \(tag)" }
+    public func helpOpenRelease(_ tag: String) -> String { zh ? "開啟 GitHub 發行版本 \(tag)" : "Open GitHub release \(tag)" }
     public var syncAccounts: String { zh ? "同步帳號" : "Sync Accounts" }
     public var syncScriptAndAccounts: String { zh ? "同步腳本與帳號" : "Sync Script & Accounts" }
     public var helpSync: String { zh ? "同步至遠端主機" : "Sync to remote hosts" }
@@ -114,7 +115,16 @@ public struct L10n: Sendable {
     }
     public var badgeThisMac: String { zh ? "本機" : "THIS MAC" }
     public var badgeCached: String { zh ? "快取" : "CACHED" }
+    public func hostCliNeedsSync(_ version: String) -> String { zh ? "v\(version) · 需同步" : "v\(version) · Needs sync" }
+    public var hostCliOldNeedsSync: String { zh ? "舊版 · 需同步" : "Old · Needs sync" }
+    public func helpRemoteCliNeedsSync(_ targetVersion: String) -> String {
+        zh
+            ? "遠端 CLI 版本落後於本機（v\(targetVersion)），請點上方「同步腳本與帳號」更新。"
+            : "Remote CLI is older than local (v\(targetVersion)). Run \"Sync Script & Accounts\" to update."
+    }
     public var switchButton: String { zh ? "切換" : "Switch" }
+    public var switchMenuPausedTag: String { zh ? "[已暫停]" : "[Paused]" }
+    public var switchMenuReadyTag: String { zh ? "(就緒)" : "(Ready)" }
     public var signedOut: String { zh ? "(未登入)" : "(signed out)" }
     public var signedInHidden: String { zh ? "(已登入 · 已隱藏)" : "(signed in · hidden)" }
     public var credentialWritten: String { zh ? "憑證已寫入" : "Credential written" }
@@ -141,6 +151,53 @@ public struct L10n: Sendable {
             return zh ? "用戶端有 \(active) 個工作進行中，暫停自動重開。" : "Client busy (\(active) active): reopen disabled until idle."
         }
         return zh ? "用戶端忙碌或 Hub RPC 無法連線，暫停自動重開。" : "Client busy or Hub RPC unreachable: reopen disabled."
+    }
+    public var saveBeforeReopenNotice: String {
+        zh ? "目前帳號尚未儲存，請先儲存目前帳號後再重開 Antigravity.app。" : "Save current account first before reopening Antigravity.app."
+    }
+
+    // MARK: - Banners
+    public func bannerHostsUnreachable(_ count: Int) -> String {
+        zh ? "\(count) 台主機無法連線，目前顯示最後已知帳號狀態。" : "\(count) host(s) unreachable; showing last known account state."
+    }
+    public func bannerSwitchedHost(_ host: String, to alias: String) -> String {
+        zh ? "已將 \(host) 切換至 \(alias)。" : "Switched \(host) to \(alias)."
+    }
+    public func bannerSwitchedAllHosts(_ count: Int, to alias: String) -> String {
+        zh ? "已將 \(count) 台主機切換至 \(alias)。" : "Switched \(count) host(s) to \(alias)."
+    }
+    public func bannerSynced(withScript: Bool) -> String {
+        if withScript {
+            return zh ? "已同步腳本與帳號至遠端主機。" : "Synced script and accounts to remote hosts."
+        }
+        return zh ? "已同步帳號至遠端主機。" : "Synced accounts to remote hosts."
+    }
+    public func bannerSavedToken(alias: String, rtHash: String) -> String {
+        zh ? "已更新 \(alias) 的儲存憑證（\(rtHash)）。" : "Updated saved token for \(alias) (\(rtHash))."
+    }
+    public var bannerEnterAliasFirst: String {
+        zh ? "請先輸入別名（例如 work 或 personal）。" : "Enter an alias name first (e.g. work or personal)."
+    }
+    public func bannerOpenedTerminalSignIn(_ alias: String) -> String {
+        zh ? "已開啟終端機進行官方 OAuth 登入（\(alias)），完成後請按重新整理。" : "Opened Terminal for official OAuth sign-in (`\(alias)`). Click Refresh after signing in."
+    }
+    public func bannerRemovedAccount(_ alias: String) -> String {
+        zh ? "已移除已存帳號 \(alias)。" : "Removed saved account \(alias)."
+    }
+    public var bannerEnterHostNameFirst: String {
+        zh ? "請先輸入主機名稱。" : "Enter a host name first."
+    }
+    public func bannerAddedHost(_ name: String) -> String {
+        zh ? "已新增主機 \(name)。" : "Added host \(name)."
+    }
+    public func bannerRemovedHost(_ name: String) -> String {
+        zh ? "已移除主機 \(name)。" : "Removed host \(name)."
+    }
+    public func bannerUpdateAvailable(_ tag: String) -> String {
+        zh ? "有新版本可用：\(tag)" : "Update available: \(tag)"
+    }
+    public func bannerOnLatestVersion(_ version: String) -> String {
+        zh ? "目前已是最新版本（v\(version)）。" : "You're on the latest version (v\(version))"
     }
 
     // MARK: - Accounts Tab

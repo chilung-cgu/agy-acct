@@ -2877,6 +2877,213 @@ print(json.dumps(payload))
         self.assertEqual(hosts_map4["node_a"]["status"], "cached")
         self.assertEqual(r4["generations_count"], 5)
 
+    def test_status_cli_version_and_linux_hub_visibility(self) -> None:
+        tok = {"id_token_email": "active@example.com", "token": {"refresh_token": "rt-active"}}
+        fake_hub = {
+            "hub_pids": [4321],
+            "live_hub_email": "stale-hub@example.com",
+            "live_hub_tier": "pro",
+            "live_hub_tier_name": "Google AI Pro",
+            "active_trajectories": 0,
+            "client_busy": False,
+            "rpc_unreachable": False,
+            "live_hub_count": 1,
+        }
+        with mock.patch.object(self.mod, "is_macos", return_value=False), \
+             mock.patch.object(self.mod, "find_linux_ssh_ls", return_value=[]), \
+             mock.patch.object(self.mod, "probe_live_hub", return_value=fake_hub):
+            self.mod.write_secret_json(self.mod.ACTIVE_TOKEN_FILE, tok)
+            self.mod.write_secret_json(self.mod.APP2_TOKEN_FILE, tok)
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc = self.mod.cmd_status(type("A", (), {"json": True})())
+            self.assertEqual(rc, 0)
+            data = json.loads(buf.getvalue())
+            self.assertEqual(data["cli_version"], self.mod.__version__)
+            self.assertEqual(data["hub_pids"], [4321])
+            self.assertIn("hub_pids=[4321]", data["app2_runtime"])
+            self.assertTrue(any("stale-hub@example.com" in n for n in data["notes"]))
+
+            txt_buf = io.StringIO()
+            with contextlib.redirect_stdout(txt_buf):
+                self.mod._print_status_block(data)
+            self.assertIn(f"cli=v{self.mod.__version__}", txt_buf.getvalue())
+
+    def test_sync_and_switch_dedup_failover_and_parallel(self) -> None:
+        self._seed_accounts()
+        cfg = {
+            "self_host": "local",
+            "hosts": ["local", "box_lan", "box_vpn", "node_b"],
+            "ssh_targets": {},
+            "host_aliases": {},
+            "launchd_label": self.mod.DEFAULT_LAUNCHD_LABEL,
+        }
+        self.mod.save_config(cfg)
+        self.mod._save_remote_stats_cache({
+            "version": 1,
+            "host_machine_ids": {"box_lan": "mid-box", "box_vpn": "mid-box", "node_b": "mid-b"},
+            "reports": {},
+        })
+
+        # 1. cmd_sync --script-only: no `ssh true` pre-probe, deduplicates box_lan/box_vpn, fails over on box_lan error
+        deploy_calls: list[str] = []
+
+        def fake_deploy(host: str) -> str:
+            deploy_calls.append(host)
+            if host == "box_lan":
+                raise RuntimeError("LAN unreachable")
+            return f"ok-{host}"
+
+        ssh_probe_calls: list[str] = []
+
+        def unexpected_ssh_run(host: str, cmd: str, stdin_text=None, timeout=25):
+            ssh_probe_calls.append(f"{host}:{cmd}")
+            return subprocess.CompletedProcess(["ssh"], 0, "", "")
+
+        with mock.patch.object(self.mod, "_resolve_ssh_endpoint", return_value=None), \
+             mock.patch.object(self.mod, "deploy_script_to_host", side_effect=fake_deploy), \
+             mock.patch.object(self.mod, "ssh_run", side_effect=unexpected_ssh_run), \
+             contextlib.redirect_stdout(out_buf := io.StringIO()):
+            rc = self.mod.cmd_sync(type("A", (), {"hosts": None, "force": False, "with_script": False, "script_only": True})())
+        self.assertEqual(rc, 0)
+        self.assertEqual(ssh_probe_calls, [])
+        self.assertIn("box_lan", deploy_calls)
+        self.assertIn("box_vpn", deploy_calls)
+        self.assertIn("node_b", deploy_calls)
+        self.assertIn("Deduplicated alias(es)", out_buf.getvalue())
+
+        # 2. _switch_targets: uniform remote account deduplicates box_lan/box_vpn and preserves target order
+        acct_work = self.mod.resolve_account("work")
+        sync_calls: list[str] = []
+        use_calls: list[str] = []
+
+        def fake_sync_acct(host: str, alias: str, obj, meta_entry, force: bool = False) -> str:
+            sync_calls.append(host)
+            if host == "box_lan":
+                raise RuntimeError("LAN down")
+            return "synced"
+
+        def fake_use_ssh(host: str, cmd: str, stdin_text=None, timeout=35):
+            use_calls.append(host)
+            return subprocess.CompletedProcess(["ssh"], 0, stdout=f"switched {host}\n", stderr="")
+
+        targets = [("box_lan", acct_work), ("box_vpn", acct_work), ("node_b", acct_work)]
+        with mock.patch.object(self.mod, "_resolve_ssh_endpoint", return_value=None), \
+             mock.patch.object(self.mod, "sync_account_to_host", side_effect=fake_sync_acct), \
+             mock.patch.object(self.mod, "ssh_run", side_effect=fake_use_ssh), \
+             contextlib.redirect_stdout(sw_buf := io.StringIO()):
+            rc_sw = self.mod._switch_targets(targets, as_json=True)
+        self.assertEqual(rc_sw, 0)
+        sw_rows = json.loads(sw_buf.getvalue())
+        self.assertEqual([r["host"] for r in sw_rows], ["box_lan", "box_vpn", "node_b"])
+        self.assertTrue(all(r["ok"] for r in sw_rows))
+        self.assertIn("same host as box_vpn", sw_rows[0]["detail"])
+        self.assertEqual(sorted(use_calls), ["box_vpn", "node_b"])
+
+    def test_log_hist_overflow_guard_offline_to_cached_and_compact_json(self) -> None:
+        # HRD-05: extreme bin_idx values never raise OverflowError
+        self.assertIsNone(self.mod._median_from_log_hist({"999999": 5, "-999999": 5}))
+        mixed = {"999999": 100, "100": 1}
+        med = self.mod._median_from_log_hist(mixed)
+        self.assertIsNotNone(med)
+        self.assertAlmostEqual(med, round(1.02 ** 100, 1), delta=0.2)
+
+        merged: dict[str, int] = {}
+        self.mod._merge_log_hists(merged, {"999999": 3, "-20000": 2, "50": 4})
+        self.assertEqual(merged, {"50": 4})
+
+        # HRD-06: stats.json and remote_stats.json use compact single-line JSON
+        self.mod._save_stats_cache({"version": 1, "files": {"a.db": {"size": 10}}})
+        raw_stats = self.mod.stats_cache_path().read_text(encoding="utf-8")
+        self.assertEqual(len(raw_stats.splitlines()), 1)
+        self.assertNotIn("\n  ", raw_stats)
+
+        self.mod._save_remote_stats_cache({"version": 1, "host_machine_ids": {"h1": "m1"}, "reports": {}})
+        raw_remote = self.mod.remote_stats_cache_path().read_text(encoding="utf-8")
+        self.assertEqual(len(raw_remote.splitlines()), 1)
+        self.assertNotIn("\n  ", raw_remote)
+
+        # HRD-05: offline -> cached upgrade when two groups resolve the same machine_id
+        cfg = {
+            "self_host": "local",
+            "hosts": ["local", "alias_a", "alias_b"],
+            "ssh_targets": {},
+            "host_aliases": {},
+            "launchd_label": self.mod.DEFAULT_LAUNCHD_LABEL,
+        }
+        self.mod.save_config(cfg)
+        cached_report = {
+            "version": self.mod.__version__,
+            "scope": "local",
+            "machine_id": "same-mid-123",
+            "days": "7",
+            "generated_at": "2026-12-31T00:00:00+00:00",
+            "conversations_scanned": 1,
+            "generations_count": 2,
+            "total_input_tokens": 100,
+            "total_output_tokens": 50,
+            "total_cache_read_tokens": 200,
+            "models": [],
+        }
+        # Only alias_b has a cached report, while alias_a & alias_b are intentionally NOT pre-grouped
+        self.mod._save_remote_stats_cache({
+            "version": 1,
+            "host_machine_ids": {"alias_a": "same-mid-123"},
+            "reports": {"7": {"alias_b": {"fetched_at": "2026-12-31T00:00:00+00:00", "machine_id": "same-mid-123", "report": cached_report}}},
+        })
+
+        def all_fail_ssh(host, cmd, stdin_text=None, timeout=15):
+            if host == "alias_a":
+                return subprocess.CompletedProcess(["ssh"], 2, "", "invalid choice: 'stats'")
+            return subprocess.CompletedProcess(["ssh"], 255, "", "down")
+
+        with mock.patch.object(self.mod, "local_machine_id", return_value="local-mid"), \
+             mock.patch.object(self.mod, "_resolve_ssh_endpoint", return_value=None), \
+             mock.patch.object(self.mod, "_group_remote_hosts_for_stats", return_value=[["alias_a"], ["alias_b"]]), \
+             mock.patch.object(self.mod, "ssh_run", side_effect=all_fail_ssh):
+            rep = self.mod.collect_all_hosts_stats(days="7")
+        hosts_map = {h["host"]: h for h in rep["hosts"]}
+        self.assertIn("alias_b", hosts_map)
+        self.assertEqual(hosts_map["alias_b"]["status"], "cached")
+        self.assertEqual(hosts_map["alias_b"]["deduped_aliases"], ["alias_a"])
+        self.assertEqual(rep["generations_count"], 2)
+
+    def test_ssh_run_keepalive_and_tracked_child_cleanup(self) -> None:
+        captured_argv: list[str] = []
+
+        class FakePopen:
+            def __init__(self, argv, **kwargs):
+                captured_argv.extend(argv)
+                self.pid = 999999
+                self.returncode = 0
+                self._polled = 0
+
+            def communicate(self, input=None, timeout=None):
+                return ("ok", "")
+
+            def poll(self):
+                return self._polled
+
+        with mock.patch.object(self.mod.subprocess, "Popen", side_effect=FakePopen):
+            res = self.mod.ssh_run("devbox", "echo hi", timeout=10)
+        self.assertEqual(res.returncode, 0)
+        self.assertIn("ServerAliveInterval=5", captured_argv)
+        self.assertIn("ServerAliveCountMax=2", captured_argv)
+        self.assertEqual(len(self.mod._ACTIVE_CHILDREN), 0)
+
+        # Real short sleep child in its own session gets terminated cleanly by _terminate_tracked_children
+        proc = subprocess.Popen(
+            [sys.executable, "-c", "import time; time.sleep(30)"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        self.mod._register_child_proc(proc, is_pgroup=True)
+        self.mod._terminate_tracked_children()
+        self.assertIsNotNone(proc.poll())
+        self.assertEqual(len(self.mod._ACTIVE_CHILDREN), 0)
+
 
 if __name__ == "__main__":
     unittest.main()
