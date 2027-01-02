@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 public struct CLIOutput: Sendable, Equatable {
@@ -10,6 +11,7 @@ public enum CLIError: LocalizedError, Sendable, Equatable {
     case cliNotFound
     case lockContention(String)
     case commandFailed(args: [String], exitCode: Int32, message: String)
+    case timedOut(args: [String], seconds: TimeInterval)
     case invalidJSON(String)
     case appleScriptFailed(String)
 
@@ -24,6 +26,9 @@ public enum CLIError: LocalizedError, Sendable, Equatable {
         case let .commandFailed(args, exitCode, message):
             let cmd = args.joined(separator: " ")
             return message.isEmpty ? "Command `\(cmd)` failed with exit code \(exitCode)." : message
+        case let .timedOut(args, seconds):
+            let cmd = args.joined(separator: " ")
+            return "Command `\(cmd)` timed out after \(Int(seconds.rounded()))s."
         case let .invalidJSON(detail):
             return "Failed to parse JSON from agy-acct: \(detail)"
         case let .appleScriptFailed(detail):
@@ -79,9 +84,10 @@ public struct CLIRunner: Sendable {
         return nil
     }
 
-    public func run(_ args: [String]) async throws -> CLIOutput {
+    public func run(_ args: [String], timeout: TimeInterval = 60) async throws -> CLIOutput {
         let path = cliPath
         let overrides = environmentOverrides
+        let effectiveTimeout = max(1.0, timeout)
         return try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<CLIOutput, Error>) in
             DispatchQueue.global(qos: .userInitiated).async {
                 let proc = Process()
@@ -106,31 +112,67 @@ public struct CLIRunner: Sendable {
                     return
                 }
 
-                let group = DispatchGroup()
-                final class DataBox: @unchecked Sendable {
-                    var data = Data()
+                final class StateBox: @unchecked Sendable {
+                    let lock = NSLock()
+                    var resumed = false
+                    var outData = Data()
+                    var errData = Data()
                 }
-                let outBox = DataBox()
-                let errBox = DataBox()
+                let box = StateBox()
+                let group = DispatchGroup()
+
+                let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .userInitiated))
+                timer.schedule(deadline: .now() + effectiveTimeout)
+                timer.setEventHandler {
+                    var shouldKill = false
+                    box.lock.withLock {
+                        if !box.resumed {
+                            box.resumed = true
+                            shouldKill = true
+                        }
+                    }
+                    guard shouldKill else { return }
+                    let pid = proc.processIdentifier
+                    if proc.isRunning {
+                        proc.terminate()
+                        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 0.5) {
+                            if proc.isRunning && pid > 0 {
+                                kill(pid, SIGKILL)
+                            }
+                        }
+                    }
+                    continuation.resume(throwing: CLIError.timedOut(args: args, seconds: effectiveTimeout))
+                }
+                timer.resume()
 
                 group.enter()
                 DispatchQueue.global(qos: .userInitiated).async {
-                    outBox.data = stdoutPipe.fileHandleForReading.readDataToEndOfFile()
+                    let data = stdoutPipe.fileHandleForReading.readDataToEndOfFile()
+                    box.lock.withLock { box.outData = data }
                     group.leave()
                 }
 
                 group.enter()
                 DispatchQueue.global(qos: .userInitiated).async {
-                    errBox.data = stderrPipe.fileHandleForReading.readDataToEndOfFile()
+                    let data = stderrPipe.fileHandleForReading.readDataToEndOfFile()
+                    box.lock.withLock { box.errData = data }
                     group.leave()
                 }
 
                 group.wait()
                 proc.waitUntilExit()
+                timer.cancel()
 
-                let outStr = String(data: outBox.data, encoding: .utf8) ?? ""
-                let errStr = String(data: errBox.data, encoding: .utf8) ?? ""
-                continuation.resume(returning: CLIOutput(exitCode: proc.terminationStatus, stdout: outStr, stderr: errStr))
+                let result: CLIOutput? = box.lock.withLock {
+                    if box.resumed { return nil }
+                    box.resumed = true
+                    let outStr = String(data: box.outData, encoding: .utf8) ?? ""
+                    let errStr = String(data: box.errData, encoding: .utf8) ?? ""
+                    return CLIOutput(exitCode: proc.terminationStatus, stdout: outStr, stderr: errStr)
+                }
+                if let result {
+                    continuation.resume(returning: result)
+                }
             }
         }
     }
@@ -187,7 +229,7 @@ public struct CLIRunner: Sendable {
             args.append("--refresh")
         }
         args.append("--json")
-        let out = try await run(args)
+        let out = try await run(args, timeout: 120)
         let trimmed = out.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.hasPrefix("{"), let parsed = try? JSONDecoder().decode(QuotaReport.self, from: Data(trimmed.utf8)) {
             return parsed
@@ -281,9 +323,13 @@ public struct CLIRunner: Sendable {
         return out.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    public func localStats(days: StatsWindow = .sevenDays) async throws -> LocalStatsReport {
-        let args = ["stats", "--days", days.cliValue, "--json"]
-        let out = try await run(args)
+    public func localStats(days: StatsWindow = .sevenDays, allHosts: Bool = false) async throws -> LocalStatsReport {
+        var args = ["stats", "--days", days.cliValue]
+        if allHosts {
+            args.append("--all-hosts")
+        }
+        args.append("--json")
+        let out = try await run(args, timeout: allHosts ? 45 : 30)
         if out.exitCode != 0 {
             throw failureError(args: args, output: out)
         }
@@ -307,7 +353,7 @@ public struct CLIRunner: Sendable {
         var args = ["sync"]
         if withScript { args.append("--with-script") }
         if scriptOnly { args.append("--script-only") }
-        let out = try await run(args)
+        let out = try await run(args, timeout: 120)
         if out.exitCode != 0 {
             throw failureError(args: args, output: out)
         }

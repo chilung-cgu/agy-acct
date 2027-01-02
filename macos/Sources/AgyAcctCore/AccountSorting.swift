@@ -66,6 +66,9 @@ public func effectiveTier(account: AccountItem, quota: AccountQuota?) -> Account
         if qSrc == "hub" && aSrc != "hub" {
             return qTier
         }
+        if qSrc == "inferred" && qTier.isPaid != aTier.isPaid {
+            return qTier
+        }
         return aTier
     }
     if aTier != .unknown { return aTier }

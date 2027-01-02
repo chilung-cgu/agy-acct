@@ -1659,4 +1659,326 @@ struct AgyAcctCoreTests {
         #expect(decodedQuota.isGeminiFullyReady == false)
         #expect(decodedQuota.isGeminiReady == true)
     }
+
+    @Test("BUG-02 & H6: effectiveTier reconciles upgraded Pro without downgrading Ultra, and separates unknownCount from freeCount")
+    func tierReconciliationAndUnknownGroupSummary() {
+        // Upgraded Free -> Pro: stale account has hub Free, fresh quota has inferred Pro
+        let staleFreeAcct = makeAccount("upgraded", tier: .free, tierSource: "hub")
+        let freshProQuota = AccountQuota(
+            alias: "upgraded",
+            email: "upgraded@example.com",
+            ok: true,
+            tier: .pro,
+            tierLabel: "Pro",
+            tierSource: "inferred"
+        )
+        #expect(effectiveTier(account: staleFreeAcct, quota: freshProQuota) == .pro)
+        #expect(effectiveTierLabel(account: staleFreeAcct, quota: freshProQuota) == "Pro")
+
+        // Ultra (hub) must NOT be downgraded to Pro (inferred)
+        let ultraHubAcct = makeAccount("ultra_user", tier: .ultra, tierSource: "hub")
+        let inferredProQuota = AccountQuota(
+            alias: "ultra_user",
+            email: "ultra_user@example.com",
+            ok: true,
+            tier: .pro,
+            tierLabel: "Pro",
+            tierSource: "inferred"
+        )
+        #expect(effectiveTier(account: ultraHubAcct, quota: inferredProQuota) == .ultra)
+
+        // Manual override on AccountItem stays authoritative over inferred quota
+        let manualFreeAcct = makeAccount("pinned_free", tier: .free, tierSource: "manual")
+        #expect(effectiveTier(account: manualFreeAcct, quota: freshProQuota) == .free)
+
+        // AccountItem.reconcilingMetadata preserves immutable identity fields while updating tier/note/disabled
+        let reconciled = staleFreeAcct.reconcilingMetadata(
+            tier: .pro,
+            tierLabel: "Pro",
+            tierSource: "inferred",
+            note: "upgraded note",
+            disabled: true
+        )
+        #expect(reconciled.alias == "upgraded")
+        #expect(reconciled.tier == .pro)
+        #expect(reconciled.tierSource == "inferred")
+        #expect(reconciled.note == "upgraded note")
+        #expect(reconciled.disabled == true)
+
+        // H6: computeAccountGroupSummary counts unknown separately instead of inflating freeCount
+        let unknownAcct = makeAccount("mystery", tier: .unknown, tierSource: "none")
+        let realFreeAcct = makeAccount("free_one", tier: .free, tierSource: "inferred")
+        let summary = computeAccountGroupSummary(
+            accounts: [ultraHubAcct, staleFreeAcct, realFreeAcct, unknownAcct],
+            quotaByAlias: ["upgraded": freshProQuota]
+        )
+        #expect(summary.ultraCount == 1)
+        #expect(summary.proCount == 1)
+        #expect(summary.freeCount == 1)
+        #expect(summary.unknownCount == 1)
+        #expect(L10n(language: .en).groupSummaryLine(summary).contains("Unknown: 1"))
+        #expect(L10n(language: .zhHant).groupSummaryLine(summary).contains("未知: 1"))
+    }
+
+    @Test("Cross-host LocalStatsReport decoding and StatsScope persistence")
+    @MainActor
+    func crossHostStatsDecodingAndScopePersistence() throws {
+        let store = InMemoryPreferencesStore()
+        let state = AppState(cliPath: nil, preferences: store)
+        #expect(state.statsScope == .allHosts)
+
+        state.statsScope = .local
+        let reloaded = AppState(cliPath: nil, preferences: store)
+        #expect(reloaded.statsScope == .local)
+
+        let jsonAllHosts = """
+        {
+          "version": "0.3.2",
+          "scope": "all-hosts",
+          "machine_id": "abc123def456",
+          "days": "7",
+          "generated_at": "2026-12-31T00:00:00Z",
+          "conversations_scanned": 5,
+          "generations_count": 12,
+          "total_input_tokens": 5000,
+          "total_output_tokens": 1200,
+          "total_cache_read_tokens": 45000,
+          "cache_hit_rate": 0.9,
+          "median_ttft_ms": 1350.0,
+          "median_tok_per_sec": 110.5,
+          "hosts": [
+            {
+              "host": "local",
+              "machine_id": "abc123def456",
+              "status": "ok",
+              "deduped_aliases": [],
+              "conversations_scanned": 2,
+              "generations_count": 4,
+              "total_tokens": 15000,
+              "total_input_tokens": 2000,
+              "total_output_tokens": 400,
+              "total_cache_read_tokens": 12600,
+              "fetched_at": "2026-12-31T00:00:00Z",
+              "error": null
+            },
+            {
+              "host": "devbox",
+              "machine_id": "fed654cba321",
+              "status": "ok",
+              "deduped_aliases": ["devbox_lan"],
+              "conversations_scanned": 3,
+              "generations_count": 8,
+              "total_tokens": 36200,
+              "total_input_tokens": 3000,
+              "total_output_tokens": 800,
+              "total_cache_read_tokens": 32400,
+              "fetched_at": "2026-12-31T00:00:00Z",
+              "error": null
+            },
+            {
+              "host": "legacy_node",
+              "machine_id": null,
+              "status": "needs_script_sync",
+              "deduped_aliases": [],
+              "conversations_scanned": 0,
+              "generations_count": 0,
+              "total_tokens": 0,
+              "total_input_tokens": 0,
+              "total_output_tokens": 0,
+              "total_cache_read_tokens": 0,
+              "fetched_at": null,
+              "error": "invalid choice: 'stats'"
+            }
+          ],
+          "models": []
+        }
+        """
+        let decoded = try JSONDecoder().decode(LocalStatsReport.self, from: Data(jsonAllHosts.utf8))
+        #expect(decoded.scope == "all-hosts")
+        #expect(decoded.machineId == "abc123def456")
+        #expect(decoded.hosts.count == 3)
+        #expect(decoded.hosts[1].dedupedAliases == ["devbox_lan"])
+        #expect(decoded.hosts[2].status == "needs_script_sync")
+    }
+
+    @Test("BUG-02/04/05/08/12/13 & H3: AppState concurrency, instant meta/quota reconciliation, stats request superseding, and CLIRunner timeout")
+    @MainActor
+    func appStateConcurrencyReconciliationAndTimeout() async throws {
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("agy-acct-swift-race-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let fakeCLI = tmpDir.appendingPathComponent("fake-agy-acct.py")
+        let logFile = tmpDir.appendingPathComponent("calls.log")
+        let script = """
+        #!/usr/bin/env python3
+        import json, os, sys, time
+        args = sys.argv[1:]
+        with open(os.environ["CALL_LOG"], "a", encoding="utf-8") as fh:
+            fh.write(" ".join(args) + "\\n")
+        cmd = args[0] if args else ""
+        if cmd == "list":
+            delay = float(os.environ.get("LIST_DELAY", "0"))
+            if delay > 0:
+                time.sleep(delay)
+            print(json.dumps([{
+                "alias": "acct1",
+                "email": "acct1@example.com",
+                "updated_display": "2026-12-31 00:00",
+                "rt_hash": "hash1",
+                "active": True,
+                "active_exact": True,
+                "note": "initial",
+                "disabled": False,
+                "tier": "free",
+                "tier_label": "Free",
+                "tier_source": "hub"
+            }]))
+        elif cmd == "hosts":
+            print(json.dumps({"self_host": "local", "config_path": "/tmp/cfg", "hosts": [{"host": "local", "is_self": True, "ssh_target": None, "aliases": []}]}))
+        elif cmd == "all-status":
+            delay = float(os.environ.get("STATUS_DELAY", "0"))
+            if delay > 0:
+                time.sleep(delay)
+            print(json.dumps([{"host": "local", "reachable": True, "active_email": "acct1@example.com", "rt_hash": "hash1"}]))
+        elif cmd == "quota":
+            print(json.dumps({
+                "version": "0.3.2",
+                "generated_at": "2026-12-31T00:00:00Z",
+                "accounts": [{
+                    "alias": "acct1",
+                    "email": "acct1@example.com",
+                    "ok": True,
+                    "stale": False,
+                    "tier": "pro",
+                    "tier_label": "Pro",
+                    "tier_source": "inferred",
+                    "note": "initial",
+                    "disabled": False,
+                    "groups": []
+                }]
+            }))
+        elif cmd == "meta":
+            print(json.dumps({
+                "alias": "acct1",
+                "email": "acct1@example.com",
+                "note": "instant-note",
+                "disabled": True,
+                "tier_override": "ultra",
+                "tier": "ultra",
+                "tier_label": "Ultra",
+                "tier_source": "manual"
+            }))
+        elif cmd == "rm":
+            print("removed")
+        elif cmd == "stats":
+            days = args[args.index("--days") + 1] if "--days" in args else "7"
+            scope = "all-hosts" if "--all-hosts" in args else "local"
+            if days == "7":
+                time.sleep(0.35)
+            else:
+                time.sleep(0.03)
+            print(json.dumps({
+                "version": "0.3.2",
+                "scope": scope,
+                "days": days,
+                "generated_at": "2026-12-31T00:00:00Z",
+                "conversations_scanned": 1,
+                "generations_count": 3 if days == "30" else 1,
+                "total_input_tokens": 100,
+                "total_output_tokens": 50,
+                "total_cache_read_tokens": 500,
+                "hosts": [],
+                "models": []
+            }))
+        elif cmd == "sleep":
+            time.sleep(5.0)
+            print("done")
+        """
+        try Data(script.utf8).write(to: fakeCLI)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: fakeCLI.path)
+
+        let baseEnv = ["CALL_LOG": logFile.path]
+        let state = AppState(cliPath: fakeCLI.path, environmentOverrides: baseEnv, preferences: InMemoryPreferencesStore())
+
+        // 1. Initial load -> acct1 starts as Free (hub)
+        await state.refreshAll()
+        #expect(state.accounts.first?.tier == .free)
+
+        // 2. BUG-02: refreshQuota reconciles state.accounts immediately to Pro without refreshAll()
+        await state.refreshQuota(force: true)
+        #expect(state.accounts.first?.tier == .pro)
+        #expect(state.accounts.first?.tierSource == "inferred")
+        #expect(state.quotaByAlias["acct1"]?.tier == .pro)
+
+        // 3. BUG-12: updateAccountMeta updates BOTH state.accounts and quotaByAlias immediately WITHOUT calling all-status
+        let callsBeforeMeta = ((try? String(contentsOf: logFile, encoding: .utf8)) ?? "").split(separator: "\n").count
+        await state.updateAccountMeta(alias: "acct1", note: "instant-note", disabled: true, tier: "ultra")
+        #expect(state.accounts.first?.tier == .ultra)
+        #expect(state.accounts.first?.note == "instant-note")
+        #expect(state.accounts.first?.disabled == true)
+        #expect(state.quotaByAlias["acct1"]?.tier == .ultra)
+        #expect(state.quotaByAlias["acct1"]?.note == "instant-note")
+        let callsAfterMeta = ((try? String(contentsOf: logFile, encoding: .utf8)) ?? "").split(separator: "\n")
+        let addedCalls = callsAfterMeta.dropFirst(callsBeforeMeta)
+        #expect(!addedCalls.contains { $0.contains("all-status") })
+
+        // 4. BUG-05: slow 7d stats followed immediately by fast 30d stats -> 30d wins and slow 7d is discarded!
+        let tSlow = Task { await state.loadLocalStats(days: .sevenDays, scope: .local, force: true) }
+        try await Task.sleep(for: .milliseconds(30))
+        let tFast = Task { await state.loadLocalStats(days: .thirtyDays, scope: .allHosts, force: true) }
+        await tFast.value
+        await tSlow.value
+        #expect(state.statsWindow == .thirtyDays)
+        #expect(state.statsScope == .allHosts)
+        #expect(state.statsReport?.days == "30")
+        #expect(state.statsReport?.scope == "all-hosts")
+        #expect(state.statsLoading == false)
+
+        // 5. BUG-04: removeAccount clears quotaByAlias immediately
+        await state.removeAccount(alias: "acct1", allHosts: false)
+        #expect(state.quotaByAlias["acct1"] == nil)
+
+        // 6. BUG-13: slow listAccounts in refreshAll started BEFORE updateAccountMeta cannot overwrite newer updateAccountMeta
+        let raceState = AppState(
+            cliPath: fakeCLI.path,
+            environmentOverrides: ["CALL_LOG": logFile.path, "LIST_DELAY": "0.40", "STATUS_DELAY": "0.60"],
+            preferences: InMemoryPreferencesStore()
+        )
+        raceState.accounts = [makeAccount("acct1", tier: .free, tierSource: "hub")]
+        let r1 = Task { await raceState.refreshAll() }
+        for _ in 0..<40 where !raceState.isLoading {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(raceState.isLoading == true)
+        await raceState.updateAccountMeta(alias: "acct1", note: "instant-note", disabled: true, tier: "ultra")
+        await r1.value
+        #expect(raceState.accounts.first?.tier == .ultra)  // older refreshAll did NOT clobber newer meta!
+        #expect(raceState.isLoading == false)
+
+        // BUG-08: overlapping refreshAll calls keep isLoading == true until the last in-flight refresh finishes
+        let rOverlap1 = Task { await raceState.refreshAll() }
+        for _ in 0..<40 where !raceState.isLoading {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        try await Task.sleep(for: .milliseconds(150))
+        let rOverlap2 = Task { await raceState.refreshAll() }
+        await rOverlap1.value
+        #expect(raceState.isLoading == true)
+        await rOverlap2.value
+        #expect(raceState.isLoading == false)
+
+        // 7. H3: CLIRunner.run enforces timeout and kills hung subprocess
+        let runner = CLIRunner(cliPath: fakeCLI.path, environmentOverrides: baseEnv)
+        var timedOut = false
+        do {
+            _ = try await runner.run(["sleep"], timeout: 1.0)
+        } catch let err as CLIError {
+            if case .timedOut = err {
+                timedOut = true
+            }
+        }
+        #expect(timedOut == true)
+    }
 }

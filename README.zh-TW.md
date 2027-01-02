@@ -17,7 +17,7 @@
 - **本機 Hub RPC 身分驗證與忙碌保護**：讀取本機 `127.0.0.1` 的 `daemon/hub_*.json`，透過 `GetUserStatus` 確認執行中用戶端的真實帳號與訂閱方案，並以 `GetAllCascadeTrajectories` 檢查是否有進行中的 AI 對話（存在活體 Hub 但 RPC 無法連線時採 fail-closed 保護），避免中斷進行中的工作。
 - **帳號方案偵測（`Pro` / `Ultra` / `Free`）與 `Pro First` 排序**：依手動設定、本機 Hub RPC 觀測或額度群組結構自動判別方案；以標準 `bucket.id` 隔離共用 Gemini 池與專屬模型池（`gemini-shared` vs `gemini-dedicated`）；支援 `--pro-first` 排序、`--ready-scope gemini|any` 與線上 `refresh_token` 輪換回寫。
 - **帳號治理與無密鑰設定備份**：透過 `agy-acct meta` 編輯備註、暫停／啟用帳號與覆寫方案；透過 `config-export` / `config-import` 匯出與還原主機清單與帳號偏好設定（**完全不含任何 OAuth / refresh token**）。
-- **純離線本機用量與效能統計（`agy-acct stats`）**：以唯讀方式解析本機 `~/.gemini/antigravity/conversations/*.db`，統計 Token 用量、快取命中率、TTFT 中位數與生成速度（tok/s），零 Google API 呼叫、無任何計費或匯率估算。
+- **純離線本機與跨主機用量統計（`agy-acct stats`）**：以唯讀方式解析本機 `~/.gemini/antigravity/conversations/*.db` 與 `~/.gemini/antigravity-cli/conversations/*.db`，統計 Token 用量、快取命中率、TTFT 中位數與生成速度（tok/s），並支援 `--all-hosts` 透過 SSH 彙整遠端主機用量（依 `machine_id` 自動去重、備援別名自動容錯切換、2% 對數直方圖還原跨主機中位數），零 Google API 呼叫、無任何計費估算。
 - **單機零設定即用，也支援跨主機 SSH 切換（`set`）**：不建立設定檔就能管理 `local`，也可透過免密碼 SSH（`BatchMode=yes`）一次切換全部或混搭主機帳號（如 `local=work dev-linux=personal`）。
 - **雙環境憑證對齊**：
   - **macOS**：同步更新 Keychain（`service="gemini"`, `account="antigravity"`）、`antigravity-oauth-token` 與 `jetski-standalone-oauth-token`；透過 SSH 遠端切換另一台 Mac 時，會透過桌面 `Aqua` LaunchAgent 代理讀寫 Keychain，避開 `User interaction is not allowed (rc=36)` 限制。
@@ -175,7 +175,7 @@ cd agy-acct
 | `meta` | 設定帳號備註、暫停／啟用狀態或覆寫方案標籤 | `agy-acct meta work --note "主力" --tier pro` |
 | `config-export` | 匯出無密鑰的主機設定與帳號偏好（零 token） | `agy-acct config-export --output backup.json` |
 | `config-import` | 匯入無密鑰的主機設定與帳號偏好 | `agy-acct config-import backup.json` |
-| `stats` | 純離線解析本機 SQLite 對話庫的 Token 與速度統計 | `agy-acct stats --days 7 --json` |
+| `stats` | 純離線解析本機或跨主機 SQLite 對話庫的 Token 與速度統計 | `agy-acct stats --all-hosts --days 7` |
 | `hosts` | 列出、增刪主機或掃描 `~/.ssh/config` | `agy-acct hosts list` |
 | `init` | 互動式產生 `~/.config/agy-acct/config.json` | `agy-acct init` |
 
@@ -218,10 +218,11 @@ agy-acct quota --json                            # 輸出結構化 JSON
 
 ### 帳號方案偵測（`Pro` / `Ultra` / `Free`）
 
-系統依序透過三種來源決定每個帳號的方案（`ultra`、`pro`、`free` 或 `unknown`）：
-1. **手動覆寫（`manual`）**：使用 `agy-acct meta <別名> --tier ultra|pro|free` 指定（可透過 `--tier auto` 恢復自動偵測）。
-2. **本機 Hub RPC 觀測（`hub`）**：執行 `status`、`save` 或 `quota` 時，若本機執行中的 Hub 回報相符的帳號信箱，自動將 `GetUserStatus` 取得的方案快取寫入 `.meta.json`。
-3. **額度結構推論（`inferred`）**：具備 `5h` 區間或 `3p`/Claude 群組者推論為 `Pro`；僅具備 `gemini-weekly` 者推論為 `Free`。
+系統依序透過下列來源決定每個帳號的方案（`ultra`、`pro`、`free` 或 `unknown`），並支援升／降級自動校正：
+1. **手動覆寫（`manual`）**：使用 `agy-acct meta <別名> --tier ultra|pro|free` 指定（透過 `--tier auto` 重設時亦會一併清除快取的 `hub_tier`）。
+2. **額度與 Hub 自動校正（`inferred`）**：當帳號中途升級（如 `Free -> Pro`）或降級（`Pro/Ultra -> Free`），而 `.meta.json` 仍殘留未重啟 Hub 的舊 `hub_tier` 時，最新額度結構會自動覆蓋並清理過期的 `hub_tier`，同時防止舊 Hub 回寫矛盾標籤造成 ping-pong 迴圈；即使付費帳號的 `5h`/`3p` 區間已耗盡而呈 `disabled`，仍會正確辨識為 `Pro`。
+3. **本機 Hub RPC 觀測（`hub`）**：執行 `status`、`save` 或 `quota` 時，若本機執行中的 Hub 回報相符的帳號信箱且未與最新額度結構矛盾，自動將 `GetUserStatus` 取得的方案寫入 `.meta.json`（保留 `Pro` 與 `Ultra` 區分）。
+4. **額度結構推論（`inferred`）**：具備 `5h` 區間或 `3p`/Claude 群組者推論為 `Pro`；僅具備 `gemini-weekly` 者推論為 `Free`。
 
 ### 標準額度池隔離（Canonical Pool Isolation）
 
@@ -280,21 +281,26 @@ agy-acct config-import agy-acct-config.json
 
 ---
 
-## 離線本機用量與效能統計（`stats`）
+## 離線本機與跨主機用量統計（`stats`）
 
-完全在本機離線統計你的 Antigravity 對話 Token 用量與生成效能：
+完全離線統計本機與各台遠端開發機（SSH Remote）的 Antigravity 對話 Token 用量與生成效能：
 
 ```zsh
-agy-acct stats                  # 預設區間摘要
-agy-acct stats --days 7         # 最近 7 天
-agy-acct stats --days 30        # 最近 30 天
-agy-acct stats --days all --json
+agy-acct stats                          # 本機預設 7 天摘要
+agy-acct stats --days 30                # 本機最近 30 天
+agy-acct stats --all-hosts --days 7     # 彙整本機與全部已設定遠端 SSH 主機
+agy-acct stats --all-hosts --days all --json
 ```
 
-- **100% 離線且唯讀**：僅以 Python 標準函式庫 `sqlite3` 搭配精簡 protobuf 解析器讀取本機 `~/.gemini/antigravity/conversations/*.db`。若資料庫有非空的 `.db-wal`，會先將 db/wal/shm 複製到暫存目錄再讀取，**絕不修改**任何原始資料庫檔案。
-- **增量本機快取**：解析結果依 `(db_mtime, db_size, wal_mtime, wal_size)` 快取於 `~/.cache/agy-acct/stats.json`，重複查詢幾乎瞬間完成。
-- **統計指標**：掃描對話數、生成次數、Input / Output / Cache Read 總 Token 數、快取命中率（%）、TTFT 中位數（ms）、生成速度中位數（tok/s），以及各模型明細。
-- **零外部 API 呼叫、無計費估算**：不發送任何網路請求，也不附帶任何價格或匯率試算。
+- **100% 離線且唯讀**：同時掃描 `~/.gemini/antigravity/conversations/*.db` 與 `~/.gemini/antigravity-cli/conversations/*.db`（依對話檔名自動去重；嚴格排除 `antigravity-ide`），僅使用 Python 標準函式庫 `sqlite3` 與精簡 protobuf 解析器。若資料庫有非空 `.db-wal`，會先複製 db/wal/shm 至暫存目錄再讀取，**絕不修改**原始資料庫檔案。
+- **跨主機彙整（`--all-hosts`）**：
+  - 透過 SSH 平行向已設定主機查詢 `~/.local/bin/agy-acct stats --days <window> --json --include-hist`。
+  - **`machine_id` 自動去重與備援別名容錯切換**：每台主機回報非機敏 12 碼 SHA-256 `machine_id`（依 `/etc/machine-id`、`/var/lib/dbus/machine-id`、macOS `IOPlatformUUID` 或 FQDN 推算）。指向同一台實體主機的多組 SSH 別名（如內網、Tailnet、公網 IP）會自動分組——僅查詢主別名，成功時略過備援別名，失敗時自動切換至備援別名，絕不重複計算用量。
+  - **跨主機中位數還原**：各模型以精簡 2% 對數直方圖（`ttft_log_hist`、`tps_log_hist`）傳遞分布，無需回傳原始樣本陣列即可準確還原全局與各模型中位數。
+  - **單機優雅降級**：遠端結果與 `host -> machine_id` 對映快取於 `~/.cache/agy-acct/remote_stats.json`（`0600`）；各主機清楚標示 `ok`、`cached`、`offline` 或 `needs_script_sync`（遠端仍為舊版腳本時，執行 `agy-acct sync --with-script` 即可啟用）。
+- **增量本機快取**：本機解析結果依 `(db_mtime, db_size, wal_mtime, wal_size)` 快取於 `~/.cache/agy-acct/stats.json`（暫時性 DB 讀取錯誤不會污染快取）。
+- **統計指標**：掃描對話數、生成次數、Input / Output / Cache Read 總 Token 數、快取命中率（%）、TTFT 中位數（ms）、生成速度中位數（tok/s）、各主機明細與各模型明細。
+- **零外部 API 呼叫、無計費估算**：不發送任何外部 API 請求，也不附帶任何價格或匯率試算。
 
 ---
 
@@ -315,7 +321,7 @@ agy-acct stats --days all --json
   - 帳號卡片顯示 **`PRO`** / **`ULTRA`** / **`FREE`** 與 **`PAUSED`** 徽章、備註文字，並可透過行內 **`...`** 選單直接編輯備註、暫停／啟用或指定方案（`Auto` / `Pro` / `Ultra` / `Free`）。
   - 面板開啟時自動監聽 `quota.json` 與 `.meta.json` 變更並即時更新畫面，關閉面板立即停止監聽。
 - **Stats（離線統計）**：
-  - 隨需載入離線統計（切換至 **Stats** 分頁時才讀取，不拖慢開啟速度），支援 `7d` / `30d` / `All` 區間與各模型 Token／快取命中率／TTFT／tok-s 明細。
+  - 隨需載入離線統計（切換至 **Stats** 分頁時才讀取），支援 **本機 / 全部主機** 切換（預設 **全部主機**，可記憶偏好）與 `7 天` / `30 天` / `全部` 區間，呈現總 Token、快取命中率、TTFT、tok/s、精簡 **各主機明細**（`OK` / `快取` / `離線` / `需同步`）與各模型明細。
 - **Settings（設定與隱私）**：
   - **Launch at Login（開機自動啟動）**（`SMAppService.mainApp`）、**English / 繁體中文** 介面語言切換、**Privacy Mode（隱私模式，僅顯示別名、隱藏信箱）**、**匯出／匯入無密鑰設定**、GitHub Releases 更新檢查（最多每 24 小時或手動點擊檢查），以及清楚區分「本機 `agy usage` 查詢」與「手動觸發 SSH 同步」的隱私與安全說明。
 

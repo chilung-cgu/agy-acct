@@ -17,6 +17,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -57,10 +58,12 @@ class TestAgyAcctCli(unittest.TestCase):
             self.mod.APP2_TOKEN_FILE,
             self.mod.APP2_DAEMON_DIR,
             self.mod.CONVERSATIONS_DIR,
+            self.mod.CLI_CONVERSATIONS_DIR,
             self.mod.config_file_path(),
             self.mod.launchd_kc_plist_path(),
             self.mod.quota_cache_path(),
             self.mod.stats_cache_path(),
+            self.mod.remote_stats_cache_path(),
         ):
             self.assertTrue(
                 str(p).startswith(self._tmp.name),
@@ -2168,6 +2171,711 @@ print(json.dumps(payload))
             [a["alias"] for a in self.mod._sort_quota_accounts([mixed, longer, untouched], sort_mode="ready")],
             ["untouched_all", "mixed_dec", "longer_cd"],
         )
+
+    # --- v0.3.2 bug fixes (BUG-01..BUG-14), hardenings (H1..H7), and cross-host offline stats ---
+
+    def test_bug01_tier_upgrade_downgrade_and_hub_ping_pong_prevention(self) -> None:
+        now_dt = dt.datetime.now(dt.timezone.utc)
+        now_iso = now_dt.isoformat()
+        older_iso = (now_dt - dt.timedelta(hours=2)).isoformat()
+        newer_iso = (now_dt + dt.timedelta(minutes=5)).isoformat()
+
+        # 1. Upgraded Free -> Pro with stale hub_tier="free" (and depleted Pro with disabled 3p-5h bucket!)
+        depleted_pro_quota = {
+            "alias": "upgraded",
+            "email": "upgraded@example.com",
+            "ok": True,
+            "stale": False,
+            "fetched_at": now_iso,
+            "groups": [
+                {
+                    "name": "Gemini Models",
+                    "buckets": [
+                        {"id": "gemini-weekly", "window": "weekly", "pool": "gemini-shared", "remaining_fraction": 0.4, "disabled": False, "reset_time": (now_dt + dt.timedelta(days=2)).strftime("%Y-%m-%dT%H:%M:%SZ"), "description": "used"},
+                        {"id": "gemini-5h", "window": "5h", "pool": "gemini-shared", "remaining_fraction": 0.0, "disabled": True, "reset_time": None, "description": ""},
+                    ],
+                },
+                {
+                    "name": "Claude and GPT models",
+                    "buckets": [
+                        {"id": "3p-weekly", "window": "weekly", "pool": "claude-gpt", "remaining_fraction": 0.6, "disabled": False, "reset_time": None, "description": ""},
+                        {"id": "3p-5h", "window": "5h", "pool": "claude-gpt", "remaining_fraction": 0.0, "disabled": True, "reset_time": None, "description": ""},
+                    ],
+                },
+            ],
+        }
+        self.assertEqual(self.mod._quota_structural_tier_signal(depleted_pro_quota), "paid")
+        self.assertEqual(
+            self.mod.infer_account_tier({"hub_tier": "free", "hub_tier_name": "Free"}, depleted_pro_quota),
+            ("pro", "Pro", "inferred"),
+        )
+        # Manual override still wins over structural inference
+        self.assertEqual(
+            self.mod.infer_account_tier({"hub_tier": "free", "tier_override": "free"}, depleted_pro_quota),
+            ("free", "Free", "manual"),
+        )
+
+        # 2. Downgraded Pro/Ultra -> Free when fresh non-stale quota is newer than hub_tier_updated_at
+        free_quota_fresh = {
+            "alias": "downgraded",
+            "email": "downgraded@example.com",
+            "ok": True,
+            "stale": False,
+            "fetched_at": now_iso,
+            "groups": [{
+                "name": "Gemini Models",
+                "buckets": [{"id": "gemini-weekly", "window": "weekly", "pool": "gemini-shared", "remaining_fraction": 0.5, "disabled": False, "description": "used"}],
+            }],
+        }
+        self.assertEqual(
+            self.mod.infer_account_tier({"hub_tier": "pro", "hub_tier_updated_at": older_iso}, free_quota_fresh),
+            ("free", "Free", "inferred"),
+        )
+        self.assertEqual(
+            self.mod.infer_account_tier({"hub_tier": "ultra"}, free_quota_fresh),
+            ("free", "Free", "inferred"),
+        )
+        # If hub_tier_updated_at is NEWER than quota.fetched_at, or quota is stale, keep hub_tier
+        self.assertEqual(
+            self.mod.infer_account_tier({"hub_tier": "pro", "hub_tier_updated_at": newer_iso}, free_quota_fresh),
+            ("pro", "Pro", "hub"),
+        )
+        stale_free = dict(free_quota_fresh, stale=True, ok=False)
+        self.assertEqual(
+            self.mod.infer_account_tier({"hub_tier": "pro", "hub_tier_updated_at": older_iso}, stale_free),
+            ("pro", "Pro", "hub"),
+        )
+
+        # 3. End-to-end list + quota --pro-first + ping-pong prevention + fresh fetch cleanup + meta --tier auto
+        self._seed_quota_account("upgraded", "upgraded@example.com", "rt-upgraded")
+        self._seed_quota_account("freeonly", "freeonly@example.com", "rt-freeonly")
+        up_obj = {"auth_method": "consumer", "id_token_email": "upgraded@example.com", "token": {"refresh_token": "rt-upgraded"}}
+        fr_obj = {"auth_method": "consumer", "id_token_email": "freeonly@example.com", "token": {"refresh_token": "rt-freeonly"}}
+        self.mod.save_meta({
+            "upgraded": {"email": "upgraded@example.com", "hub_tier": "free", "hub_tier_name": "Free"},
+            "freeonly": {"email": "freeonly@example.com", "hub_tier": "free", "hub_tier_name": "Free"},
+        })
+        q_up = dict(depleted_pro_quota, rt_hash=self.mod.token_hash(up_obj))
+        q_fr = {
+            "alias": "freeonly",
+            "email": "freeonly@example.com",
+            "ok": True,
+            "stale": False,
+            "fetched_at": now_iso,
+            "rt_hash": self.mod.token_hash(fr_obj),
+            "groups": [{
+                "name": "Gemini Models",
+                "buckets": [{"id": "gemini-weekly", "window": "weekly", "pool": "gemini-shared", "remaining_fraction": 0.5, "disabled": False, "reset_time": (now_dt + dt.timedelta(hours=10)).strftime("%Y-%m-%dT%H:%M:%SZ"), "description": "used"}],
+            }],
+        }
+        self.mod._save_quota_cache({"accounts": {"upgraded": q_up, "freeonly": q_fr}})
+
+        # list --json immediately reports upgraded as Pro
+        buf_list = io.StringIO()
+        with mock.patch.object(self.mod, "read_active_credential", return_value=None), \
+             mock.patch.object(sys, "argv", ["agy-acct", "list", "--json"]), \
+             contextlib.redirect_stdout(buf_list):
+            self.assertEqual(self.mod.main(), 0)
+        by_alias = {item["alias"]: item for item in json.loads(buf_list.getvalue())}
+        self.assertEqual(by_alias["upgraded"]["tier"], "pro")
+        self.assertEqual(by_alias["upgraded"]["tier_label"], "Pro")
+        self.assertEqual(by_alias["upgraded"]["tier_source"], "inferred")
+        self.assertEqual(by_alias["freeonly"]["tier"], "free")
+
+        # quota --sort cd --pro-first sorts upgraded (Pro) AHEAD of freeonly (earlier CD but Free)
+        buf_q = io.StringIO()
+        with mock.patch.object(self.mod, "read_active_credential", return_value=None), \
+             mock.patch.object(self.mod, "probe_live_hub", return_value={"live_hub_email": None}), \
+             mock.patch.object(sys, "argv", ["agy-acct", "quota", "--sort", "cd", "--pro-first", "--json"]), \
+             contextlib.redirect_stdout(buf_q):
+            self.assertEqual(self.mod.main(), 0)
+        q_items = json.loads(buf_q.getvalue())["accounts"]
+        self.assertEqual([a["alias"] for a in q_items], ["upgraded", "freeonly"])
+        self.assertEqual(q_items[0]["tier"], "pro")
+
+        # Ping-pong guard: un-restarted Live Hub reporting stale "free" MUST NOT write hub_tier back
+        self.mod.save_meta({"upgraded": {"email": "upgraded@example.com"}})
+        self.mod._sync_hub_tier_to_meta(
+            {"live_hub_email": "upgraded@example.com", "live_hub_tier": "free", "live_hub_tier_name": "Free"}
+        )
+        self.assertNotIn("hub_tier", self.mod.load_meta().get("upgraded", {}))
+
+        # Non-contradicting Live Hub ("pro") writes hub_tier AND hub_tier_updated_at
+        self.mod._sync_hub_tier_to_meta(
+            {"live_hub_email": "upgraded@example.com", "live_hub_tier": "pro", "live_hub_tier_name": "Google AI Pro"}
+        )
+        m_synced = self.mod.load_meta()["upgraded"]
+        self.assertEqual(m_synced["hub_tier"], "pro")
+        self.assertTrue(m_synced.get("hub_tier_updated_at"))
+
+        # cmd_save also skips contradicting hub_tier ("free" vs fresh paid quota)
+        self.mod.save_meta({"upgraded": {"email": "upgraded@example.com"}})
+        with mock.patch.object(self.mod, "read_active_credential", return_value=up_obj), \
+             mock.patch.object(self.mod, "write_active_credential"), \
+             mock.patch.object(self.mod, "probe_live_hub", return_value={"live_hub_email": "upgraded@example.com", "live_hub_tier": "free", "live_hub_tier_name": "Free"}), \
+             mock.patch.object(sys, "argv", ["agy-acct", "save", "upgraded", "--json"]), \
+             contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(self.mod.main(), 0)
+        self.assertNotIn("hub_tier", self.mod.load_meta().get("upgraded", {}))
+
+        # Fresh ok cmd_quota --refresh clears stale contradicting hub_tier in .meta.json
+        self.mod.save_meta({"upgraded": {"email": "upgraded@example.com", "hub_tier": "free", "hub_tier_name": "Free", "hub_tier_updated_at": older_iso}})
+        fake_raw = {
+            "ok": True,
+            "source": "saved",
+            "error": None,
+            "needs_login": False,
+            "token_rotated": False,
+            "rt_hash": self.mod.token_hash(up_obj),
+            "groups": depleted_pro_quota["groups"],
+        }
+        with mock.patch.object(self.mod, "read_active_credential", return_value=None), \
+             mock.patch.object(self.mod, "probe_live_hub", return_value={"live_hub_email": None}), \
+             mock.patch.object(self.mod, "_run_agy_usage_isolated", return_value=fake_raw), \
+             mock.patch.object(sys, "argv", ["agy-acct", "quota", "upgraded", "--refresh", "--json"]), \
+             contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(self.mod.main(), 0)
+        m_after_refresh = self.mod.load_meta()["upgraded"]
+        self.assertNotIn("hub_tier", m_after_refresh)
+        self.assertNotIn("hub_tier_name", m_after_refresh)
+        self.assertNotIn("hub_tier_updated_at", m_after_refresh)
+
+        # cmd_meta --tier auto clears tier_override AND hub_tier / hub_tier_name / hub_tier_updated_at
+        self.mod.save_meta({
+            "upgraded": {
+                "email": "upgraded@example.com",
+                "tier_override": "ultra",
+                "hub_tier": "free",
+                "hub_tier_name": "Free",
+                "hub_tier_updated_at": older_iso,
+            }
+        })
+        with mock.patch.object(sys, "argv", ["agy-acct", "meta", "upgraded", "--tier", "auto", "--json"]), \
+             contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(self.mod.main(), 0)
+        m_auto = self.mod.load_meta()["upgraded"]
+        for k in ("tier_override", "hub_tier", "hub_tier_name", "hub_tier_updated_at"):
+            self.assertNotIn(k, m_auto)
+
+    def test_bug03_bug04_bug07_bug14_quota_stale_orphan_rebind_and_merge(self) -> None:
+        now_dt = dt.datetime.now(dt.timezone.utc)
+        now_iso = now_dt.isoformat()
+
+        # BUG-03: cached stale entry (including legacy ok=True, stale=True) must stay ok=False, stale=True without rewriting cache
+        self._seed_quota_account("staleb3", "staleb3@example.com", "rt-staleb3")
+        obj_b3 = {"auth_method": "consumer", "id_token_email": "staleb3@example.com", "token": {"refresh_token": "rt-staleb3"}}
+        entry_b3 = self._make_quota_entry("staleb3", ok=True, stale=True, error="transient timeout", needs_login=True, fetched_at=now_iso)
+        entry_b3["rt_hash"] = self.mod.token_hash(obj_b3)
+        self.mod._save_quota_cache({"accounts": {"staleb3": entry_b3}})
+        mtime_before = self.mod.quota_cache_path().stat().st_mtime_ns
+
+        buf_b3 = io.StringIO()
+        with mock.patch.object(self.mod, "read_active_credential", return_value=None), \
+             mock.patch.object(self.mod, "probe_live_hub", return_value={"live_hub_email": None}), \
+             mock.patch.object(sys, "argv", ["agy-acct", "quota", "staleb3", "--json"]), \
+             contextlib.redirect_stdout(buf_b3):
+            rc = self.mod.main()
+        self.assertEqual(rc, 1)
+        out_b3 = json.loads(buf_b3.getvalue())["accounts"][0]
+        self.assertTrue(out_b3["from_cache"])
+        self.assertTrue(out_b3["stale"])
+        self.assertFalse(out_b3["ok"])
+        self.assertEqual(out_b3["error"], "transient timeout")
+        self.assertTrue(out_b3["needs_login"])
+        self.assertEqual(self.mod.quota_cache_path().stat().st_mtime_ns, mtime_before)
+
+        # BUG-04: rm cleans quota.json; full cmd_quota prunes orphans; mismatched email/rt_hash never leaks old groups/tier
+        self._seed_quota_account("keepme", "keepme@example.com", "rt-keepme")
+        keep_obj = {"auth_method": "consumer", "id_token_email": "keepme@example.com", "token": {"refresh_token": "rt-keepme"}}
+        keep_q = self._make_quota_entry("keepme", fetched_at=now_iso)
+        keep_q["rt_hash"] = self.mod.token_hash(keep_obj)
+        orphan_q = self._make_quota_entry("ghost_alias", fetched_at=now_iso)
+        reused_wrong_q = self._make_quota_entry("reused_slot", fetched_at=now_iso)
+        reused_wrong_q["email"] = "old_owner@example.com"
+        reused_wrong_q["rt_hash"] = "deadbeef00"
+        self._seed_quota_account("reused_slot", "new_owner@example.com", "rt-new-owner")
+        self.mod._save_quota_cache({"accounts": {
+            "staleb3": entry_b3,
+            "keepme": keep_q,
+            "ghost_alias": orphan_q,
+            "reused_slot": reused_wrong_q,
+        }})
+
+        # list --json must NOT inherit old_owner's Pro tier on reused_slot
+        buf_l = io.StringIO()
+        with mock.patch.object(self.mod, "read_active_credential", return_value=None), \
+             mock.patch.object(sys, "argv", ["agy-acct", "list", "--json"]), \
+             contextlib.redirect_stdout(buf_l):
+            self.assertEqual(self.mod.main(), 0)
+        reused_item = [x for x in json.loads(buf_l.getvalue()) if x["alias"] == "reused_slot"][0]
+        self.assertEqual(reused_item["tier"], "unknown")
+
+        # rm deletes quota.json entry
+        with mock.patch.object(self.mod, "read_active_credential", return_value=None), \
+             mock.patch.object(sys, "argv", ["agy-acct", "rm", "staleb3"]), \
+             contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(self.mod.main(), 0)
+        self.assertNotIn("staleb3", self.mod._load_quota_cache()["accounts"])
+
+        # Full quota run prunes ghost_alias and does NOT reuse old_owner's stale groups on fetch failure for reused_slot
+        fail_raw = {"ok": False, "source": "saved", "error": "net down", "needs_login": False, "token_rotated": False, "rt_hash": "new", "groups": []}
+        with mock.patch.object(self.mod, "read_active_credential", return_value=None), \
+             mock.patch.object(self.mod, "probe_live_hub", return_value={"live_hub_email": None}), \
+             mock.patch.object(self.mod, "_run_agy_usage_isolated", return_value=fail_raw), \
+             mock.patch.object(sys, "argv", ["agy-acct", "quota", "--json"]), \
+             contextlib.redirect_stdout(buf_full := io.StringIO()):
+            self.assertEqual(self.mod.main(), 1)
+        reused_out = [x for x in json.loads(buf_full.getvalue())["accounts"] if x["alias"] == "reused_slot"][0]
+        self.assertFalse(reused_out["stale"])
+        self.assertEqual(reused_out["groups"], [])
+        self.assertNotIn("ghost_alias", self.mod._load_quota_cache()["accounts"])
+
+        # BUG-07: overwriting alias with different email via cmd_save & REMOTE_SYNC_PY clears old metadata & quota cache
+        self.mod.save_meta({
+            "keepme": {
+                "email": "keepme@example.com",
+                "hub_tier": "pro",
+                "hub_tier_name": "Pro",
+                "hub_tier_updated_at": now_iso,
+                "tier_override": "ultra",
+                "note": "old note",
+                "disabled": True,
+            }
+        })
+        new_cred = {"auth_method": "consumer", "id_token_email": "different@example.com", "token": {"refresh_token": "rt-diff"}}
+        with mock.patch.object(self.mod, "read_active_credential", return_value=new_cred), \
+             mock.patch.object(self.mod, "write_active_credential"), \
+             mock.patch.object(self.mod, "probe_live_hub", return_value={"live_hub_email": None}), \
+             mock.patch.object(sys, "argv", ["agy-acct", "save", "keepme", "--json"]), \
+             contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(self.mod.main(), 0)
+        m_rebound = self.mod.load_meta()["keepme"]
+        self.assertEqual(m_rebound["email"], "different@example.com")
+        for k in ("hub_tier", "hub_tier_name", "hub_tier_updated_at", "tier_override", "note", "disabled"):
+            self.assertNotIn(k, m_rebound)
+        self.assertNotIn("keepme", self.mod._load_quota_cache()["accounts"])
+
+        # Also verify REMOTE_SYNC_PY clears old metadata & quota cache when alias email changes
+        self.mod.save_meta({
+            "syncslot": {
+                "email": "first@example.com",
+                "hub_tier": "pro",
+                "tier_override": "pro",
+                "note": "old sync note",
+                "disabled": True,
+                "updated_at": "2026-01-01T00:00:00Z",
+            }
+        })
+        self.mod.write_secret_json(
+            self.mod.ACCOUNTS_DIR / "syncslot.json",
+            {"auth_method": "consumer", "id_token_email": "first@example.com", "token": {"refresh_token": "rt-first"}},
+        )
+        self.mod._save_quota_cache({"accounts": {"syncslot": self._make_quota_entry("syncslot", fetched_at=now_iso)}})
+        sync_payload = {
+            "force": True,
+            "items": [{
+                "alias": "syncslot",
+                "token": {"auth_method": "consumer", "id_token_email": "second@example.com", "token": {"refresh_token": "rt-second"}},
+                "meta": {"updated_at": now_iso},
+            }],
+        }
+        proc_sync = subprocess.run(
+            [sys.executable, "-c", self.mod.REMOTE_SYNC_PY],
+            input=json.dumps(sync_payload),
+            text=True,
+            capture_output=True,
+            env=os.environ.copy(),
+        )
+        self.assertEqual(proc_sync.returncode, 0, proc_sync.stderr)
+        m_sync = self.mod.load_meta()["syncslot"]
+        self.assertEqual(m_sync["email"], "second@example.com")
+        for k in ("hub_tier", "tier_override", "note", "disabled"):
+            self.assertNotIn(k, m_sync)
+        self.assertNotIn("syncslot", self.mod._load_quota_cache()["accounts"])
+
+        # BUG-14: concurrent writer adding acct_b while slow cmd_quota acct_a runs MUST NOT be lost
+        self._seed_quota_account("acct_a", "a@example.com", "rt-a")
+        self._seed_quota_account("acct_b", "b@example.com", "rt-b")
+        obj_a = {"auth_method": "consumer", "id_token_email": "a@example.com", "token": {"refresh_token": "rt-a"}}
+        obj_b = {"auth_method": "consumer", "id_token_email": "b@example.com", "token": {"refresh_token": "rt-b"}}
+        self.mod._save_quota_cache({"accounts": {}})
+
+        def fake_fetch_a(alias, obj, timeout, fetched_at=None):
+            # Simulate concurrent process writing acct_b into quota.json mid-fetch
+            b_entry = self._make_quota_entry("acct_b", fetched_at=now_iso)
+            b_entry["rt_hash"] = self.mod.token_hash(obj_b)
+            self.mod._save_quota_cache({"accounts": {"acct_b": b_entry}})
+            return {
+                "ok": True,
+                "source": "saved",
+                "error": None,
+                "needs_login": False,
+                "token_rotated": False,
+                "rt_hash": self.mod.token_hash(obj_a),
+                "groups": self._make_quota_entry("acct_a", fetched_at=now_iso)["groups"],
+            }
+
+        with mock.patch.object(self.mod, "read_active_credential", return_value=None), \
+             mock.patch.object(self.mod, "probe_live_hub", return_value={"live_hub_email": None}), \
+             mock.patch.object(self.mod, "_run_agy_usage_isolated", side_effect=fake_fetch_a), \
+             mock.patch.object(sys, "argv", ["agy-acct", "quota", "acct_a", "--refresh", "--json"]), \
+             contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(self.mod.main(), 0)
+        merged_cache = self.mod._load_quota_cache()["accounts"]
+        self.assertIn("acct_a", merged_cache)
+        self.assertIn("acct_b", merged_cache)
+
+    def test_bug06_bug09_bug10_bug11_and_hardenings(self) -> None:
+        # BUG-06: transient _scan_conversation_db error on valid SQLite DB does NOT poison cache
+        conv_dir = self.mod.CONVERSATIONS_DIR
+        conv_dir.mkdir(parents=True, exist_ok=True)
+        now_ts = int(dt.datetime.now(dt.timezone.utc).timestamp())
+        db_ok = conv_dir / "transient.db"
+        conn = sqlite3.connect(str(db_ok))
+        conn.execute("CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB)")
+        conn.execute("INSERT INTO gen_metadata VALUES (0, ?)", (self._make_pb_gen_metadata(step_uuid="aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa", model="gemini-4-neon", inp=100, out=20, cache_read=80, ttft_ms=500.0, stream_ms=200.0),))
+        conn.commit()
+        conn.close()
+        os.utime(db_ok, (now_ts, now_ts))
+
+        with mock.patch.object(self.mod, "_scan_conversation_db", side_effect=sqlite3.OperationalError("database is locked")):
+            r_err = self.mod.collect_local_stats(days="7")
+        self.assertEqual(r_err["generations_count"], 0)
+        self.assertNotIn("transient.db", self.mod._load_stats_cache().get("files", {}))
+        r_retry = self.mod.collect_local_stats(days="7")
+        self.assertEqual(r_retry["generations_count"], 1)
+
+        # BUG-09: tier normalization precedence ultra -> pro -> free + multi-Hub primary binding
+        self.assertEqual(self.mod._normalize_hub_tier("free-pro-promo", None, None), "pro")
+        self.assertEqual(self.mod._normalize_hub_tier("g1-ultra-pro", None, None), "ultra")
+        self.assertEqual(self.mod._normalize_hub_tier("standard-free", None, None), "free")
+
+        daemon_dir = self.mod.APP2_DAEMON_DIR
+        daemon_dir.mkdir(parents=True, exist_ok=True)
+        hub_a = daemon_dir / "hub_a.json"
+        hub_b = daemon_dir / "hub_b.json"
+        hub_b.write_text(json.dumps({"pid": 2002, "httpPort": 19002, "csrfToken": "tok-b"}), encoding="utf-8")
+        os.chmod(hub_b, 0o600)
+        hub_a.write_text(json.dumps({"pid": 2001, "httpPort": 19001, "csrfToken": "tok-a"}), encoding="utf-8")
+        os.chmod(hub_a, 0o600)
+        os.utime(hub_b, (now_ts - 10, now_ts - 10))
+        os.utime(hub_a, (now_ts, now_ts))  # Hub A is newest (primary)
+
+        def fake_rpc(port, csrf, method, timeout=1.5):
+            if method == "GetAllCascadeTrajectories":
+                return {"trajectorySummaries": {}}
+            if port == 19001:
+                # Hub A has email only (no tier)
+                return {"userStatus": {"email": "hub-a@example.com"}}
+            # Hub B has different email + Ultra tier (must NOT cross-pollute Hub A!)
+            return {"userStatus": {"email": "hub-b@example.com", "userTier": {"id": "g1-ultra-tier", "name": "Ultra"}}}
+
+        with mock.patch.object(self.mod, "_validate_hub_process", return_value=True), \
+             mock.patch.object(self.mod, "_hub_connect_rpc", side_effect=fake_rpc):
+            info = self.mod.probe_live_hub()
+        self.assertEqual(info["live_hub_email"], "hub-a@example.com")
+        self.assertIsNone(info["live_hub_tier"])
+        self.assertIsNone(info["live_hub_tier_name"])
+
+        # BUG-10: cmd_config_import normalizes using imported host_aliases, NOT pre-existing local host_aliases
+        self.mod.save_config({
+            "self_host": "local",
+            "hosts": ["local", "old_target"],
+            "ssh_targets": {},
+            "host_aliases": {"devbox": "old_target"},
+            "launchd_label": "io.github.agy-acct.keychain",
+        })
+        imp_path = self.tmp_path / "import_cfg.json"
+        imp_path.write_text(json.dumps({
+            "schema_version": 1,
+            "config": {
+                "self_host": "macbook",
+                "hosts": ["macbook", "devbox", "db"],
+                "ssh_targets": {"db": "devbox-ssh"},
+                "host_aliases": {"db": "devbox"},
+            },
+        }), encoding="utf-8")
+        with mock.patch.object(sys, "argv", ["agy-acct", "config-import", str(imp_path), "--json"]), \
+             contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(self.mod.main(), 0)
+        cfg_after = self.mod.load_config()
+        self.assertEqual(cfg_after["hosts"], ["macbook", "devbox"])
+        self.assertEqual(cfg_after["ssh_targets"], {"devbox": "devbox-ssh"})
+        self.assertEqual(cfg_after["host_aliases"], {"db": "devbox"})
+
+        # BUG-11: deploy_script_to_host preserves valid remote self_host in hosts and ensures invariant when missing
+        captured_scripts: list[tuple[str, dict]] = []
+
+        def fake_remote_exec(host, script, payload, timeout=25):
+            captured_scripts.append((script, payload))
+            # Force Linux inside isolated subprocess so macOS launchctl / Aqua LaunchAgent is NEVER invoked in tests
+            safe_script = "import platform as _p\n_p.system = lambda: 'Linux'\n" + script
+            proc = subprocess.run(
+                [sys.executable, "-c", safe_script],
+                input=json.dumps(payload),
+                text=True,
+                capture_output=True,
+                env=os.environ.copy(),
+            )
+            if proc.returncode != 0:
+                raise RuntimeError(proc.stderr)
+            return proc.stdout.strip()
+
+        # Case A: remote config already has self_host="devbox" in hosts=["devbox", "node2"] -> deploying via backup alias keeps "devbox"
+        self.mod.save_config({"self_host": "devbox", "hosts": ["devbox", "node2"], "ssh_targets": {}, "host_aliases": {}})
+        with mock.patch.object(self.mod, "_remote_py_exec", side_effect=fake_remote_exec):
+            res_a = self.mod.deploy_script_to_host("devbox_backup")
+        self.assertIn("script updated", res_a)
+        cfg_a = self.mod.load_config()
+        self.assertEqual(cfg_a["self_host"], "devbox")
+        self.assertIn(cfg_a["self_host"], cfg_a["hosts"])
+
+        # Case B: remote config had self_host="orphan" NOT in hosts=["node2"] -> sets self_host="devbox_new" and inserts into hosts
+        self.mod.save_config({"self_host": "orphan", "hosts": ["node2"], "ssh_targets": {}, "host_aliases": {}})
+        with mock.patch.object(self.mod, "_remote_py_exec", side_effect=fake_remote_exec):
+            self.mod.deploy_script_to_host("devbox_new")
+        cfg_b = self.mod.load_config()
+        self.assertEqual(cfg_b["self_host"], "devbox_new")
+        self.assertIn("devbox_new", cfg_b["hosts"])
+        self.assertIn("node2", cfg_b["hosts"])
+
+        # H1: cmd_all_status runs remote checks in parallel while preserving original host order
+        self.mod.save_config({"self_host": "local", "hosts": ["local", "h1", "h2", "h3"], "ssh_targets": {}, "host_aliases": {}})
+        delays = {"h1": 0.18, "h2": 0.02, "h3": 0.10}
+
+        def fake_ssh_status(host, cmd, stdin_text=None, timeout=25):
+            time.sleep(delays[host])
+            payload = json.dumps({
+                "active_email": f"{host}@example.com",
+                "rt_hash": f"hash-{host}",
+                "app2_runtime": "ok",
+                "warnings": [],
+                "notes": [],
+            })
+            return subprocess.CompletedProcess(["ssh"], 0, stdout=payload, stderr="")
+
+        t0 = time.monotonic()
+        buf_all = io.StringIO()
+        with mock.patch.object(self.mod, "collect_status_data", return_value={"active_email": "local@example.com", "rt_hash": "hash-local", "app2_runtime": "ok", "warnings": [], "notes": []}), \
+             mock.patch.object(self.mod, "ssh_run", side_effect=fake_ssh_status), \
+             mock.patch.object(sys, "argv", ["agy-acct", "all-status", "--json"]), \
+             contextlib.redirect_stdout(buf_all):
+            self.assertEqual(self.mod.main(), 0)
+        elapsed = time.monotonic() - t0
+        rows = json.loads(buf_all.getvalue())
+        self.assertEqual([r["host"] for r in rows], ["local", "h1", "h2", "h3"])
+        self.assertLess(elapsed, 0.28)  # sequential would be >= 0.30s
+
+        # H3: _quit_macos_app_bundle returns quit-timeout on osascript TimeoutExpired
+        with mock.patch.object(self.mod.subprocess, "run", side_effect=subprocess.TimeoutExpired(["osascript"], 8.0)):
+            self.assertEqual(self.mod._quit_macos_app_bundle("Antigravity", lambda: [123], timeout=8.0), "quit-timeout")
+
+        # H4: _persist_rotated_token retries on LockContentionError and succeeds
+        self._seed_quota_account("rot_retry", "rot_retry@example.com", "rt-before")
+        orig_rot = {"auth_method": "consumer", "id_token_email": "rot_retry@example.com", "token": {"refresh_token": "rt-before"}}
+        upd_rot = {"auth_method": "consumer", "id_token_email": "rot_retry@example.com", "token": {"refresh_token": "rt-after"}}
+        attempts = {"n": 0}
+        real_lock = self.mod.acquire_switch_lock
+
+        @contextlib.contextmanager
+        def flaky_lock():
+            attempts["n"] += 1
+            if attempts["n"] < 3:
+                raise self.mod.LockContentionError("busy")
+            with real_lock():
+                yield
+
+        with mock.patch.object(self.mod, "acquire_switch_lock", side_effect=flaky_lock):
+            rotated, new_hash = self.mod._persist_rotated_token("rot_retry", orig_rot, upd_rot)
+        self.assertTrue(rotated)
+        self.assertEqual(attempts["n"], 3)
+        self.assertEqual(new_hash, self.mod.token_hash(upd_rot))
+
+        # H5: _kc_via_aqua refuses symlink KC_LOCK_FILE
+        self.mod.ensure_accounts_dir()
+        if self.mod.KC_LOCK_FILE.exists() or self.mod.KC_LOCK_FILE.is_symlink():
+            self.mod.KC_LOCK_FILE.unlink()
+        dummy_target = self.tmp_path / "symlink_target"
+        dummy_target.write_text("x", encoding="utf-8")
+        self.mod.KC_LOCK_FILE.symlink_to(dummy_target)
+        with self.assertRaisesRegex(RuntimeError, "Refusing symlink lock file"):
+            self.mod._kc_via_aqua({"op": "read"})
+        self.mod.KC_LOCK_FILE.unlink()
+
+        # H7: _run_agy_usage_isolated forwards whitelisted proxy vars and excludes arbitrary secrets
+        captured_env: dict[str, str] = {}
+
+        def fake_exec_usage(cwd, env, timeout, fetched_at=None):
+            captured_env.update(env)
+            return [], None, False
+
+        with mock.patch.dict(os.environ, {"HTTPS_PROXY": "http://proxy.example.com:8080", "no_proxy": "localhost", "UNRELATED_SECRET": "nope"}), \
+             mock.patch.object(self.mod, "_execute_agy_usage", side_effect=fake_exec_usage):
+            self.mod._run_agy_usage_isolated("rot_retry", orig_rot, timeout=10)
+        self.assertEqual(captured_env.get("HTTPS_PROXY"), "http://proxy.example.com:8080")
+        self.assertEqual(captured_env.get("no_proxy"), "localhost")
+        self.assertNotIn("UNRELATED_SECRET", captured_env)
+
+    def test_stats_dual_dir_and_all_hosts_dedup_failover_hist_and_needs_sync(self) -> None:
+        now_dt = dt.datetime.now(dt.timezone.utc)
+        now_ts = int(now_dt.timestamp())
+
+        def write_conv_db(path: Path, rows: list[tuple[str, int, int, int, float, float]]) -> None:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            conn = sqlite3.connect(str(path))
+            conn.execute("CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB)")
+            for idx, (model, inp, out, cache_r, ttft, stream) in enumerate(rows):
+                conn.execute(
+                    "INSERT INTO gen_metadata VALUES (?, ?)",
+                    (idx, self._make_pb_gen_metadata(step_uuid=f"00000000-0000-0000-0000-{idx:012d}", model=model, inp=inp, out=out, cache_read=cache_r, ttft_ms=ttft, stream_ms=stream)),
+                )
+            conn.commit()
+            conn.close()
+            os.utime(path, (now_ts, now_ts))
+
+        # 1. Local dual-dir scan (antigravity + antigravity-cli), deduped by filename, excluding antigravity-ide
+        write_conv_db(self.mod.CONVERSATIONS_DIR / "shared.db", [("gemini-4-neon", 100, 50, 400, 1000.0, 500.0)])
+        write_conv_db(self.mod.CLI_CONVERSATIONS_DIR / "shared.db", [("gemini-4-neon", 100, 50, 400, 1000.0, 500.0)])
+        write_conv_db(self.mod.CLI_CONVERSATIONS_DIR / "cli_only.db", [("gemini-4-neon", 200, 100, 600, 1400.0, 1000.0)])
+        ide_dir = self.tmp_path / ".gemini" / "antigravity-ide" / "conversations"
+        write_conv_db(ide_dir / "ide_ignored.db", [("gemini-4-neon", 99999, 99999, 99999, 500.0, 500.0)])
+
+        local_rep = self.mod.collect_local_stats(days="7", now=now_dt, include_hist=True)
+        self.assertEqual(local_rep["scope"], "local")
+        self.assertEqual(len(local_rep["machine_id"]), 12)
+        self.assertEqual(local_rep["conversations_scanned"], 2)  # shared.db deduped + cli_only.db; ide_ignored.db excluded
+        self.assertEqual(local_rep["generations_count"], 2)
+        self.assertEqual(local_rep["total_input_tokens"], 300)
+        self.assertNotIn("ttft_log_hist", local_rep)
+        self.assertNotIn("tps_log_hist", local_rep)
+        self.assertIn("ttft_log_hist", local_rep["models"][0])
+        self.assertIn("tps_log_hist", local_rep["models"][0])
+
+        # Explicit conversations_dir scans ONLY that directory
+        only_main = self.mod.collect_local_stats(days="7", conversations_dir=self.mod.CONVERSATIONS_DIR, now=now_dt)
+        self.assertEqual(only_main["conversations_scanned"], 1)
+
+        # 2. Cross-host aggregation: machine_id dedup, alias skip, automatic failover, cached fallback, needs_script_sync, offline, and 2% log-hist medians
+        self.mod.save_config({
+            "self_host": "local",
+            "hosts": ["local", "node_a", "node_a_alt", "node_legacy", "node_down"],
+            "ssh_targets": {},
+            "host_aliases": {},
+        })
+
+        def make_remote_report(mid: str, ttft_vals: list[float], tps_vals: list[float], inp: int, out: int, cache_r: int) -> dict:
+            th: dict[str, int] = {}
+            sh: dict[str, int] = {}
+            for v in ttft_vals:
+                self.mod._log_hist_add(th, v)
+            for v in tps_vals:
+                self.mod._log_hist_add(sh, v)
+            return {
+                "version": self.mod.__version__,
+                "scope": "local",
+                "machine_id": mid,
+                "days": "7",
+                "generated_at": now_dt.isoformat(),
+                "conversations_scanned": 3,
+                "generations_count": len(ttft_vals),
+                "total_input_tokens": inp,
+                "total_output_tokens": out,
+                "total_cache_read_tokens": cache_r,
+                "cache_hit_rate": round(cache_r / (inp + cache_r), 4),
+                "median_ttft_ms": round(sorted(ttft_vals)[len(ttft_vals) // 2], 1),
+                "median_tok_per_sec": round(sorted(tps_vals)[len(tps_vals) // 2], 1),
+                "models": [{
+                    "model": "gemini-4-neon",
+                    "generations": len(ttft_vals),
+                    "input_tokens": inp,
+                    "output_tokens": out,
+                    "cache_read_tokens": cache_r,
+                    "median_ttft_ms": round(sorted(ttft_vals)[len(ttft_vals) // 2], 1),
+                    "median_tok_per_sec": round(sorted(tps_vals)[len(tps_vals) // 2], 1),
+                    "ttft_log_hist": th,
+                    "tps_log_hist": sh,
+                }],
+            }
+
+        remote_a_rep = make_remote_report("aaaa1111bbbb", [2000.0, 2200.0, 2400.0], [120.0, 140.0, 160.0], 500, 200, 1500)
+        called_hosts: list[str] = []
+
+        # Run 1: node_a and node_a_alt return SAME machine_id -> deduped cleanly (zero double-counting!)
+        def ssh_run_1(host, cmd, stdin_text=None, timeout=15):
+            called_hosts.append(host)
+            if host in ("node_a", "node_a_alt"):
+                return subprocess.CompletedProcess(["ssh"], 0, stdout=json.dumps(remote_a_rep), stderr="")
+            if host == "node_legacy":
+                return subprocess.CompletedProcess(["ssh"], 2, stdout="", stderr="agy-acct: error: argument cmd: invalid choice: 'stats'")
+            return subprocess.CompletedProcess(["ssh"], 255, stdout="", stderr="ssh: connect to host node_down: Operation timed out")
+
+        with mock.patch.object(self.mod, "local_machine_id", return_value="local0000001"), \
+             mock.patch.object(self.mod, "_resolve_ssh_endpoint", return_value=None), \
+             mock.patch.object(self.mod, "ssh_run", side_effect=ssh_run_1), \
+             mock.patch.object(sys, "argv", ["agy-acct", "stats", "--all-hosts", "--days", "7", "--json"]), \
+             contextlib.redirect_stdout(buf1 := io.StringIO()):
+            self.assertEqual(self.mod.main(), 0)
+        r1 = json.loads(buf1.getvalue())
+        self.assertEqual(r1["scope"], "all-hosts")
+        # local (2 gens, 300 inp) + node_a (3 gens, 500 inp); node_a_alt MUST NOT double-count!
+        self.assertEqual(r1["generations_count"], 5)
+        self.assertEqual(r1["total_input_tokens"], 800)
+        hosts_map1 = {h["host"]: h for h in r1["hosts"]}
+        self.assertEqual(list(hosts_map1.keys()), ["local", "node_a", "node_legacy", "node_down"])
+        self.assertEqual(hosts_map1["node_a"]["status"], "ok")
+        self.assertEqual(hosts_map1["node_a"]["deduped_aliases"], ["node_a_alt"])
+        self.assertEqual(hosts_map1["node_legacy"]["status"], "needs_script_sync")
+        self.assertEqual(hosts_map1["node_down"]["status"], "offline")
+        # Combined TTFTs: [1000, 1400, 2000, 2200, 2400] -> exact median = 2000.0 (2% log bin within 2%)
+        self.assertAlmostEqual(r1["median_ttft_ms"], 2000.0, delta=45.0)
+        self.assertTrue(self.mod.remote_stats_cache_path().exists())
+        self.assertEqual(stat.S_IMODE(self.mod.remote_stats_cache_path().stat().st_mode), 0o600)
+
+        # Run 2: cached machine_id groups [node_a, node_a_alt] -> node_a_alt is SKIPPED when node_a succeeds!
+        called_hosts.clear()
+        with mock.patch.object(self.mod, "local_machine_id", return_value="local0000001"), \
+             mock.patch.object(self.mod, "_resolve_ssh_endpoint", return_value=None), \
+             mock.patch.object(self.mod, "ssh_run", side_effect=ssh_run_1):
+            r2 = self.mod.collect_all_hosts_stats(days="7", now=now_dt)
+        self.assertIn("node_a", called_hosts)
+        self.assertNotIn("node_a_alt", called_hosts)
+        self.assertEqual(r2["generations_count"], 5)
+
+        # Run 3: node_a fails -> automatic FAILOVER to node_a_alt succeeds!
+        called_hosts.clear()
+
+        def ssh_run_failover(host, cmd, stdin_text=None, timeout=15):
+            called_hosts.append(host)
+            if host == "node_a":
+                return subprocess.CompletedProcess(["ssh"], 255, stdout="", stderr="ssh: connect failed")
+            if host == "node_a_alt":
+                return subprocess.CompletedProcess(["ssh"], 0, stdout=json.dumps(remote_a_rep), stderr="")
+            if host == "node_legacy":
+                return subprocess.CompletedProcess(["ssh"], 2, stdout="", stderr="invalid choice: 'stats'")
+            return subprocess.CompletedProcess(["ssh"], 255, stdout="", stderr="timeout")
+
+        with mock.patch.object(self.mod, "local_machine_id", return_value="local0000001"), \
+             mock.patch.object(self.mod, "_resolve_ssh_endpoint", return_value=None), \
+             mock.patch.object(self.mod, "ssh_run", side_effect=ssh_run_failover):
+            r3 = self.mod.collect_all_hosts_stats(days="7", now=now_dt)
+        self.assertEqual(called_hosts.count("node_a"), 1)
+        self.assertEqual(called_hosts.count("node_a_alt"), 1)
+        hosts_map3 = {h["host"]: h for h in r3["hosts"]}
+        self.assertEqual(hosts_map3["node_a_alt"]["status"], "ok")
+        self.assertEqual(hosts_map3["node_a_alt"]["deduped_aliases"], ["node_a"])
+        self.assertEqual(r3["generations_count"], 5)
+
+        # Run 4: BOTH node_a and node_a_alt fail -> graceful degradation to status="cached"
+        def ssh_run_all_down(host, cmd, stdin_text=None, timeout=15):
+            return subprocess.CompletedProcess(["ssh"], 255, stdout="", stderr="network unreachable")
+
+        with mock.patch.object(self.mod, "local_machine_id", return_value="local0000001"), \
+             mock.patch.object(self.mod, "_resolve_ssh_endpoint", return_value=None), \
+             mock.patch.object(self.mod, "ssh_run", side_effect=ssh_run_all_down):
+            r4 = self.mod.collect_all_hosts_stats(days="7", now=now_dt)
+        hosts_map4 = {h["host"]: h for h in r4["hosts"]}
+        self.assertEqual(hosts_map4["node_a"]["status"], "cached")
+        self.assertEqual(r4["generations_count"], 5)
 
 
 if __name__ == "__main__":

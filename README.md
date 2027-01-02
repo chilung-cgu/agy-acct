@@ -17,7 +17,7 @@ Switching Google accounts directly inside `agy` with `/logout` revokes active se
 - **Local Hub RPC verification & busy-agent guard**: Queries local loopback `daemon/hub_*.json` (`127.0.0.1`) to confirm live client identity and exact subscription tier (`GetUserStatus`), and inspects running AI trajectories (`GetAllCascadeTrajectories`, fail-closed) so switching never interrupts an active agent.
 - **Tier-aware quota monitor (`Pro` / `Ultra` / `Free`)**: Detects account tiers via Hub RPC, quota bucket structure, or manual override; isolates dedicated Gemini pools from shared Gemini pools via canonical `bucket.id` tags; supports `--pro-first` sorting, unified `--ready-scope gemini|any`, and automatic live refresh-token rotation write-back.
 - **Account governance & non-secret config backup**: Annotate, pause/enable, or override tiers with `agy-acct meta`, and back up host/metadata settings with `config-export` / `config-import` (zero refresh tokens).
-- **Pure offline local usage stats (`agy-acct stats`)**: Inspects local `~/.gemini/antigravity/conversations/*.db` strictly read-only for token totals, cache hit rate, median TTFT, and median tok/s — zero Google API calls and zero pricing/currency estimates.
+- **Pure offline local & cross-host usage stats (`agy-acct stats`)**: Inspects local `~/.gemini/antigravity/conversations/*.db` and `~/.gemini/antigravity-cli/conversations/*.db` strictly read-only for token totals, cache hit rate, median TTFT, and median tok/s — and aggregates configured SSH hosts with `--all-hosts` (`machine_id` deduplication, automatic alias failover, and 2% log-histogram medians) with zero Google API calls and zero pricing/currency estimates.
 - **Zero-config single host or SSH multi-host (`set`)**: Works immediately on `local`, or switches one host, all hosts, or per-host mixes (`local=work dev-linux=personal`) over passwordless SSH (`BatchMode=yes`).
 - **Dual storage synchronization**:
   - **macOS**: Keeps macOS Keychain (`service="gemini"`, `account="antigravity"`), `antigravity-oauth-token`, and `jetski-standalone-oauth-token` aligned — even over SSH, using an on-demand GUI `Aqua` LaunchAgent so `security(1)` never fails with `User interaction is not allowed`.
@@ -175,7 +175,7 @@ Single-machine use requires **zero configuration**. To manage multiple Macs and 
 | `meta` | Set account note, pause/enable state, or tier override | `agy-acct meta work --note "Main" --tier pro` |
 | `config-export` | Export non-secret hosts & account metadata (zero tokens) | `agy-acct config-export --output backup.json` |
 | `config-import` | Import non-secret hosts & account metadata | `agy-acct config-import backup.json` |
-| `stats` | Pure offline local usage & performance stats from SQLite | `agy-acct stats --days 7 --json` |
+| `stats` | Pure offline local or cross-host usage & performance stats | `agy-acct stats --all-hosts --days 7` |
 | `hosts` | List, add, remove hosts or scan `~/.ssh/config` | `agy-acct hosts list` |
 | `init` | Guided multi-host setup wizard | `agy-acct init` |
 
@@ -218,10 +218,11 @@ agy-acct quota --json                            # structured JSON output
 
 ### Account Tier Detection (`Pro` / `Ultra` / `Free`)
 
-Each account resolves a normalized tier (`ultra`, `pro`, `free`, or `unknown`) using three ordered sources:
-1. **Manual override (`manual`)**: Set explicitly via `agy-acct meta <alias> --tier ultra|pro|free` (reset with `--tier auto`).
-2. **Live Hub RPC (`hub`)**: Observed from local `GetUserStatus` (`userTier` / `planName`) and cached automatically in `.meta.json` whenever `status`, `save`, or `quota` matches the active email.
-3. **Quota structure inference (`inferred`)**: Accounts with a `5h` bucket or `3p`/Claude group infer `Pro`; accounts with `gemini-weekly` only infer `Free`.
+Each account resolves a normalized tier (`ultra`, `pro`, `free`, or `unknown`) using ordered sources with automatic upgrade/downgrade reconciliation:
+1. **Manual override (`manual`)**: Set explicitly via `agy-acct meta <alias> --tier ultra|pro|free` (reset with `--tier auto`, which also clears cached `hub_tier`).
+2. **Quota-vs-Hub reconciliation (`inferred`)**: If an account upgrades (`Free -> Pro`) or downgrades (`Pro/Ultra -> Free`) while a cached `hub_tier` in `.meta.json` is still stale from an un-restarted Hub, fresh quota structure automatically overrides and cleans up the stale `hub_tier` (while skipping contradicting Hub write-backs to prevent ping-pong loops). Depleted paid accounts whose `5h`/`3p` buckets are marked `disabled` are still recognized as `Pro`.
+3. **Live Hub RPC (`hub`)**: Observed from local `GetUserStatus` (`userTier` / `planName`) and cached automatically in `.meta.json` (preserving `Pro` vs `Ultra` distinction).
+4. **Quota structure inference (`inferred`)**: Accounts with a `5h` bucket or `3p`/Claude group infer `Pro`; accounts with `gemini-weekly` only infer `Free`.
 
 ### Canonical Pool Isolation
 
@@ -280,21 +281,26 @@ agy-acct config-import agy-acct-config.json
 
 ---
 
-## Offline Local Usage & Performance Stats (`stats`)
+## Offline Local & Cross-Host Usage Stats (`stats`)
 
-Analyze your local Antigravity token usage and generation latency completely offline:
+Analyze your Antigravity token usage and generation latency completely offline — locally or aggregated across all configured SSH hosts:
 
 ```sh
-agy-acct stats                  # default summary
-agy-acct stats --days 7         # last 7 days
-agy-acct stats --days 30        # last 30 days
-agy-acct stats --days all --json
+agy-acct stats                          # local summary (default 7d)
+agy-acct stats --days 30                # local last 30 days
+agy-acct stats --all-hosts --days 7     # aggregate local + all configured SSH hosts
+agy-acct stats --all-hosts --days all --json
 ```
 
-- **100% offline & read-only**: Scans `~/.gemini/antigravity/conversations/*.db` locally using Python stdlib `sqlite3` and a minimal protobuf wire parser. When a conversation database has a non-empty `.db-wal`, `agy-acct` copies the db/wal/shm files to a temporary directory before reading so it **never** modifies source database files.
-- **Incremental local cache**: Caches parsed metrics in `~/.cache/agy-acct/stats.json` keyed by `(db_mtime, db_size, wal_mtime, wal_size)`.
-- **Metrics reported**: Conversations scanned, generation count, total input / output / cache-read tokens, cache hit rate %, median TTFT (ms), median generation speed (tok/s), and per-model breakdown.
-- **Zero Google API calls & zero billing guesses**: Makes no network requests and reports raw token/latency metrics only (no pricing or currency conversions).
+- **100% offline & read-only**: Scans both `~/.gemini/antigravity/conversations/*.db` and `~/.gemini/antigravity-cli/conversations/*.db` (deduped by conversation filename; strictly excluding `antigravity-ide`) using Python stdlib `sqlite3` and a minimal protobuf wire parser. When a conversation database has a non-empty `.db-wal`, `agy-acct` copies the db/wal/shm files to a temporary directory before reading so it **never** modifies source database files.
+- **Cross-host aggregation (`--all-hosts`)**:
+  - Queries configured SSH hosts in parallel via `~/.local/bin/agy-acct stats --days <window> --json --include-hist`.
+  - **Automatic `machine_id` deduplication & alias failover**: Each host reports a non-secret 12-char SHA-256 `machine_id` (from `/etc/machine-id`, `/var/lib/dbus/machine-id`, macOS `IOPlatformUUID`, or FQDN). Multiple SSH aliases pointing to the same physical machine (e.g., LAN + Tailnet + public IP) are grouped automatically — only the primary alias is queried, backups are skipped on success and automatically used for failover if primary is unreachable, and physical machines are never double-counted.
+  - **Accurate cross-host medians**: Per-model compact 2% log-binned sparse histograms (`ttft_log_hist`, `tps_log_hist`) allow accurate global and per-model median reconstruction across hosts without transmitting raw sample arrays.
+  - **Graceful per-host degradation**: Caches remote reports and `host -> machine_id` mappings in `~/.cache/agy-acct/remote_stats.json` (`0600`), reporting per-host status `ok`, `cached`, `offline`, or `needs_script_sync` (when a remote host runs an older `agy-acct` version — run `agy-acct sync --with-script` to enable it).
+- **Incremental local cache**: Caches parsed local metrics in `~/.cache/agy-acct/stats.json` keyed by `(db_mtime, db_size, wal_mtime, wal_size)` (transient DB read errors are never poisoned into cache).
+- **Metrics reported**: Conversations scanned, generation count, total input / output / cache-read tokens, cache hit rate %, median TTFT (ms), median generation speed (tok/s), per-host breakdown, and per-model breakdown.
+- **Zero Google API calls & zero billing guesses**: Makes no external API requests and reports raw token/latency metrics only (no pricing or currency conversions).
 
 ---
 
@@ -315,7 +321,7 @@ agy-acct stats --days all --json
   - Account cards with **`PRO`** / **`ULTRA`** / **`FREE`** and **`PAUSED`** badges, inline notes, and a quick **`...`** menu to edit Note, Pause/Enable, or set Tier (`Auto` / `Pro` / `Ultra` / `Free`).
   - Lightweight file-watch auto-refresh while the panel is open (watches `quota.json` and `.meta.json`, stops immediately when closed).
 - **Stats**:
-  - On-demand offline dashboard (`7d` / `30d` / `All`) showing total tokens, cache hit rate %, median TTFT ms, median tok/s, and per-model breakdown. Never runs until you open the **Stats** tab.
+  - On-demand offline dashboard supporting **Local / All Hosts** toggle (persisted, default **All Hosts**) and `7d` / `30d` / `All` windows, showing total tokens, cache hit rate %, median TTFT ms, median tok/s, a compact **Per-Host Breakdown** card (`OK` / `Cached` / `Offline` / `Needs Sync`), and per-model breakdown. Never runs until you open the **Stats** tab.
 - **Settings**:
   - **Launch at Login** toggle (`SMAppService.mainApp`), **English / 繁體中文** language switcher, **Privacy Mode** toggle (alias-only view hiding emails), **Export / Import Non-Secret Config** buttons, GitHub Release update check (at most once every 24 hours or on click), and a clear Privacy & Security disclosure separating local `agy usage` checks from explicit SSH credential sync.
 

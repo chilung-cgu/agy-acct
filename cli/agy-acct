@@ -53,7 +53,7 @@ from pathlib import Path
 from typing import Any
 from xml.sax.saxutils import escape as xml_escape
 
-__version__ = "0.3.1"
+__version__ = "0.3.2"
 
 ACCOUNTS_DIR = Path.home() / ".gemini" / "antigravity-cli" / "accounts"
 META_FILE = ACCOUNTS_DIR / ".meta.json"
@@ -67,6 +67,7 @@ ACTIVE_TOKEN_FILE = Path.home() / ".gemini" / "antigravity-cli" / "antigravity-o
 APP2_TOKEN_FILE = Path.home() / ".gemini" / "jetski-standalone-oauth-token"
 APP2_DAEMON_DIR = Path.home() / ".gemini" / "antigravity" / "daemon"
 CONVERSATIONS_DIR = Path.home() / ".gemini" / "antigravity" / "conversations"
+CLI_CONVERSATIONS_DIR = Path.home() / ".gemini" / "antigravity-cli" / "conversations"
 APP2_STORAGE_FILE = Path.home() / "Library" / "Application Support" / "Antigravity" / "app_storage.json"
 
 DEFAULT_LAUNCHD_LABEL = "io.github.agy-acct.keychain"
@@ -478,7 +479,16 @@ def _kc_via_aqua(req: dict[str, Any], timeout: float = 8.0) -> dict[str, Any]:
     """Proxy macOS Keychain operations through the Aqua GUI session without CLI secret args."""
     ensure_accounts_dir()
     KC_LOCK_FILE.parent.mkdir(parents=True, exist_ok=True)
-    fd = os.open(KC_LOCK_FILE, os.O_CREAT | os.O_RDWR, 0o600)
+    if KC_LOCK_FILE.is_symlink():
+        raise RuntimeError(f"Refusing symlink lock file: {KC_LOCK_FILE}")
+    kc_flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(KC_LOCK_FILE, kc_flags, 0o600)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise RuntimeError(f"Refusing symlink lock file: {KC_LOCK_FILE}") from exc
+        raise
+    os.fchmod(fd, 0o600)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX)
         label = ensure_aqua_agent()
@@ -1206,10 +1216,10 @@ def _normalize_hub_tier(tier_id: str | None, tier_name: str | None, plan_name: s
         return None
     if "ultra" in combined:
         return "ultra"
-    if "free" in combined:
-        return "free"
     if "pro" in combined:
         return "pro"
+    if "free" in combined:
+        return "free"
     return None
 
 
@@ -1272,6 +1282,7 @@ def probe_live_hub(timeout: float = 1.5) -> dict[str, Any]:
     hub_pids: list[int] = []
     total_running = 0
     any_unreachable = False
+    primary_hub_bound = False
 
     for _mtime, path in candidates:
         try:
@@ -1296,14 +1307,13 @@ def probe_live_hub(timeout: float = 1.5) -> dict[str, Any]:
         seen_pids.add(pid)
         hub_pids.append(pid)
 
-        # Query GetUserStatus
+        # Query GetUserStatus — bind (email, tier, tier_name) atomically from the same primary Hub
         try:
             us_resp = _hub_connect_rpc(port, csrf, "GetUserStatus", timeout=timeout)
             user_status = us_resp.get("userStatus") if isinstance(us_resp.get("userStatus"), dict) else us_resp
-            if isinstance(user_status, dict):
-                email = user_status.get("email")
-                if result["live_hub_email"] is None and isinstance(email, str) and email.strip():
-                    result["live_hub_email"] = email.strip()
+            if isinstance(user_status, dict) and not primary_hub_bound:
+                raw_email = user_status.get("email")
+                hub_email = raw_email.strip() if isinstance(raw_email, str) and raw_email.strip() else None
                 user_tier = user_status.get("userTier") if isinstance(user_status.get("userTier"), dict) else {}
                 tier_id = user_tier.get("id") if isinstance(user_tier.get("id"), str) else None
                 tier_name = user_tier.get("name") if isinstance(user_tier.get("name"), str) else None
@@ -1311,12 +1321,12 @@ def probe_live_hub(timeout: float = 1.5) -> dict[str, Any]:
                 plan_info = plan_status.get("planInfo") if isinstance(plan_status.get("planInfo"), dict) else {}
                 plan_name = plan_info.get("planName") if isinstance(plan_info.get("planName"), str) else None
                 norm_tier = _normalize_hub_tier(tier_id, tier_name, plan_name)
-                if result["live_hub_tier"] is None and norm_tier:
+                best_name = (tier_name or plan_name or "").strip() or None
+                if hub_email is not None or norm_tier is not None or best_name is not None:
+                    result["live_hub_email"] = hub_email
                     result["live_hub_tier"] = norm_tier
-                if result["live_hub_tier_name"] is None:
-                    best_name = (tier_name or plan_name or "").strip()
-                    if best_name:
-                        result["live_hub_tier_name"] = best_name
+                    result["live_hub_tier_name"] = best_name
+                    primary_hub_bound = True
         except Exception:
             any_unreachable = True
 
@@ -1339,7 +1349,11 @@ def _sync_hub_tier_to_meta(
     hub_info: dict[str, Any],
     saved_rows: list[tuple[str, dict[str, Any], dict[str, Any]]] | None = None,
 ) -> None:
-    """Cache live Hub observed tier into .meta.json for matching email (only writes when changed)."""
+    """Cache live Hub observed tier into .meta.json for matching email (only writes when changed).
+
+    Skips writing stale hub_tier values that contradict fresh cached quota structure
+    (prevents upgrade/downgrade ping-pong with un-restarted Live Hub sessions).
+    """
     hub_email = hub_info.get("live_hub_email")
     hub_tier = hub_info.get("live_hub_tier")
     hub_tier_name = hub_info.get("live_hub_tier_name")
@@ -1347,23 +1361,38 @@ def _sync_hub_tier_to_meta(
         return
     rows = saved_rows if saved_rows is not None else list_saved_accounts()
     target_email = hub_email.strip().lower()
-    matching_aliases = [
-        alias
+    matching_pairs = [
+        (alias, obj)
         for alias, obj, _ in rows
         if str(obj.get("id_token_email") or "").strip().lower() == target_email
     ]
-    if not matching_aliases:
+    if not matching_pairs:
         return
+    cached_quota = _load_quota_cache().get("accounts", {})
     try:
         with acquire_switch_lock():
             meta = load_meta()
             changed = False
-            for alias in matching_aliases:
+            now_iso = dt.datetime.now(dt.timezone.utc).isoformat()
+            for alias, obj in matching_pairs:
+                q_entry = cached_quota.get(alias) if isinstance(cached_quota.get(alias), dict) else None
+                if _hub_tier_contradicts_fresh_quota(
+                    hub_tier,
+                    q_entry,
+                    email=target_email,
+                    rhash=token_hash(obj),
+                ):
+                    continue
                 entry = dict(meta.get(alias) or {})
                 new_name = str(hub_tier_name).strip() if isinstance(hub_tier_name, str) and hub_tier_name.strip() else _tier_label(hub_tier)
-                if entry.get("hub_tier") != hub_tier or entry.get("hub_tier_name") != new_name:
+                if (
+                    entry.get("hub_tier") != hub_tier
+                    or entry.get("hub_tier_name") != new_name
+                    or not entry.get("hub_tier_updated_at")
+                ):
                     entry["hub_tier"] = hub_tier
                     entry["hub_tier_name"] = new_name
+                    entry["hub_tier_updated_at"] = now_iso
                     meta[alias] = entry
                     changed = True
             if changed:
@@ -1387,11 +1416,15 @@ def read_macos_app2_last_user() -> str | None:
 
 def _quit_macos_app_bundle(app_name: str, pid_finder: Any, timeout: float = 8.0) -> str:
     """Ask a macOS app to quit via AppleScript, verify exit code and PID termination."""
-    proc = subprocess.run(
-        ["osascript", "-e", f'tell application "{app_name}" to quit'],
-        text=True,
-        capture_output=True,
-    )
+    try:
+        proc = subprocess.run(
+            ["osascript", "-e", f'tell application "{app_name}" to quit'],
+            text=True,
+            capture_output=True,
+            timeout=min(timeout, 8.0),
+        )
+    except subprocess.TimeoutExpired:
+        return "quit-timeout"
     if proc.returncode != 0:
         return "quit-failed"
     deadline = time.monotonic() + timeout
@@ -1687,6 +1720,94 @@ def _tier_label(tier: str) -> str:
     return {"ultra": "Ultra", "pro": "Pro", "free": "Free"}.get(tier, "")
 
 
+def _quota_entry_matches_account(
+    quota_entry: dict[str, Any] | None,
+    *,
+    email: str = "",
+    rhash: str = "",
+) -> bool:
+    """Verify a cached quota entry belongs to the same account (email OR rt_hash match)."""
+    if not isinstance(quota_entry, dict):
+        return False
+    q_email = str(quota_entry.get("email") or "").strip().lower()
+    a_email = email.strip().lower()
+    q_hash = str(quota_entry.get("rt_hash") or "").strip()
+    a_hash = rhash.strip()
+    if q_email and a_email and q_email == a_email:
+        return True
+    if q_hash and q_hash != "-" and a_hash and a_hash != "-" and q_hash == a_hash:
+        return True
+    return False
+
+
+def _quota_structural_tier_signal(quota_entry: dict[str, Any] | None) -> str | None:
+    """Inspect usable quota groups (including disabled buckets) for structural paid vs free signal.
+
+    Depleted Pro/Ultra accounts still expose `3p-5h` / `5h` buckets (often with `disabled=True`),
+    whereas genuine Free accounts only expose `gemini-shared` `weekly` without any `5h` or `3p`/`claude` bucket.
+    """
+    if not isinstance(quota_entry, dict) or not (quota_entry.get("ok") or quota_entry.get("stale")):
+        return None
+    groups = quota_entry.get("groups") or []
+    has_paid = False
+    has_gem_weekly = False
+    for g in groups:
+        if not isinstance(g, dict):
+            continue
+        gname = str(g.get("name", ""))
+        gname_low = gname.lower()
+        for b in g.get("buckets") or []:
+            if not isinstance(b, dict):
+                continue
+            win = str(b.get("window", "")).strip().lower()
+            pool = _bucket_pool(b, gname)
+            bid_low = str(b.get("id", "")).strip().lower()
+            if (
+                win == "5h"
+                or pool in ("claude-gpt", "claude", "3p")
+                or "claude" in gname_low
+                or "3p" in gname_low
+                or bid_low == "3p"
+                or bid_low.startswith("3p-")
+            ):
+                has_paid = True
+            if pool == "gemini-shared" and win == "weekly":
+                has_gem_weekly = True
+    if has_paid:
+        return "paid"
+    if has_gem_weekly:
+        return "free"
+    return None
+
+
+def _hub_tier_contradicts_fresh_quota(
+    hub_tier: str,
+    quota_entry: dict[str, Any] | None,
+    *,
+    email: str = "",
+    rhash: str = "",
+) -> bool:
+    """Return True if an observed Live Hub tier contradicts a fresh matching quota snapshot."""
+    if hub_tier not in VALID_TIERS:
+        return False
+    if not isinstance(quota_entry, dict) or not quota_entry.get("ok") or quota_entry.get("stale"):
+        return False
+    if not _quota_entry_matches_account(quota_entry, email=email, rhash=rhash):
+        return False
+    signal = _quota_structural_tier_signal(quota_entry)
+    if hub_tier == "free" and signal == "paid":
+        return True
+    if hub_tier in ("pro", "ultra") and signal == "free":
+        return True
+    return False
+
+
+def _clear_rebound_alias_meta(entry: dict[str, Any]) -> None:
+    """Strip account-specific governance/tier fields when an alias is rebound to a different email."""
+    for key in ("hub_tier", "hub_tier_name", "hub_tier_updated_at", "tier_override", "note", "disabled"):
+        entry.pop(key, None)
+
+
 def infer_account_tier(
     meta_entry: dict[str, Any] | None,
     quota_entry: dict[str, Any] | None = None,
@@ -1695,9 +1816,12 @@ def infer_account_tier(
 
     Precedence:
       1. Manual override in .meta.json (`tier_override` in ultra/pro/free) -> 'manual'
-      2. Live Hub observed tier cached in .meta.json (`hub_tier`) -> 'hub'
-      3. Structural inference from usable quota groups -> 'inferred'
-      4. Unknown -> ('unknown', '', 'none')
+      2. Upgrade reconciliation: stale `hub_tier == 'free'` overridden by structural `'paid'` quota -> ('pro', 'Pro', 'inferred')
+      3. Downgrade reconciliation: stale `hub_tier in ('pro', 'ultra')` overridden by fresh non-stale `'free'` quota
+         when `quota.fetched_at` is present and newer than `hub_tier_updated_at` (or `hub_tier_updated_at` absent) -> ('free', 'Free', 'inferred')
+      4. Live Hub observed tier cached in .meta.json (`hub_tier`) -> 'hub'
+      5. Structural inference from usable quota groups -> 'inferred'
+      6. Unknown -> ('unknown', '', 'none')
     """
     m = meta_entry if isinstance(meta_entry, dict) else {}
     raw_override = str(m.get("tier_override") or "").strip().lower()
@@ -1705,35 +1829,30 @@ def infer_account_tier(
         return raw_override, _tier_label(raw_override), "manual"
 
     raw_hub = str(m.get("hub_tier") or "").strip().lower()
+    signal = _quota_structural_tier_signal(quota_entry)
+
+    if raw_hub == "free" and signal == "paid":
+        return "pro", "Pro", "inferred"
+
+    if (
+        raw_hub in ("pro", "ultra")
+        and signal == "free"
+        and isinstance(quota_entry, dict)
+        and quota_entry.get("ok")
+        and not quota_entry.get("stale")
+    ):
+        quota_fetched_dt = _parse_iso_dt(quota_entry.get("fetched_at"))
+        hub_updated_dt = _parse_iso_dt(m.get("hub_tier_updated_at"))
+        if quota_fetched_dt is not None and (hub_updated_dt is None or quota_fetched_dt > hub_updated_dt):
+            return "free", "Free", "inferred"
+
     if raw_hub in VALID_TIERS:
         return raw_hub, _tier_label(raw_hub), "hub"
 
-    if isinstance(quota_entry, dict) and (quota_entry.get("ok") or quota_entry.get("stale")):
-        groups = quota_entry.get("groups") or []
-        has_5h = False
-        has_3p = False
-        has_gem_weekly = False
-        for g in groups:
-            if not isinstance(g, dict):
-                continue
-            gname = str(g.get("name", ""))
-            gname_low = gname.lower()
-            buckets = g.get("buckets") or []
-            for b in buckets:
-                if not isinstance(b, dict) or b.get("disabled"):
-                    continue
-                win = str(b.get("window", "")).strip().lower()
-                pool = _bucket_pool(b, gname)
-                if win == "5h":
-                    has_5h = True
-                if pool == "claude-gpt" or "claude" in gname_low or "3p" in gname_low:
-                    has_3p = True
-                if pool == "gemini-shared" and win == "weekly":
-                    has_gem_weekly = True
-        if has_5h or has_3p:
-            return "pro", "Pro", "inferred"
-        if has_gem_weekly:
-            return "free", "Free", "inferred"
+    if signal == "paid":
+        return "pro", "Pro", "inferred"
+    if signal == "free":
+        return "free", "Free", "inferred"
 
     return "unknown", "", "none"
 
@@ -1754,7 +1873,8 @@ def cmd_list(args: argparse.Namespace) -> int:
         updated_disp = _format_updated_at(m, src_path)
         same_email = bool(active_email) and email.lower() == active_email
         exact = same_email and (rhash == active_hash)
-        q_entry = cached_quota.get(alias) if isinstance(cached_quota.get(alias), dict) else None
+        raw_q_entry = cached_quota.get(alias) if isinstance(cached_quota.get(alias), dict) else None
+        q_entry = raw_q_entry if _quota_entry_matches_account(raw_q_entry, email=email, rhash=rhash) else None
         tier, tier_label, tier_source = infer_account_tier(m, q_entry)
         note = str(m.get("note") or "") if isinstance(m, dict) else ""
         disabled = bool(m.get("disabled", False)) if isinstance(m, dict) else False
@@ -2186,20 +2306,37 @@ def cmd_save(args: argparse.Namespace) -> int:
                 alias = validate_alias(local_part[:64])
 
         ensure_accounts_dir()
+        meta = load_meta()
+        prev_email = _existing_alias_email(alias) or str((meta.get(alias) or {}).get("email") or "")
+        email_changed = bool(prev_email) and prev_email.strip().lower() != email.strip().lower()
+
         clean = {k: v for k, v in cred.items() if k != "writer_id"}
         clean["id_token_email"] = email
         out = ACCOUNTS_DIR / f"{alias}.json"
         write_secret_json(out, clean)
-        meta = load_meta()
+
         entry = dict(meta.get(alias) or {})
+        if email_changed:
+            _clear_rebound_alias_meta(entry)
+            _remove_quota_cache_aliases({alias})
+        now_iso = dt.datetime.now(dt.timezone.utc).isoformat()
         entry["email"] = email
-        entry["updated_at"] = dt.datetime.now(dt.timezone.utc).isoformat()
+        entry["updated_at"] = now_iso
         hub_info = probe_live_hub()
         hub_email = hub_info.get("live_hub_email")
         hub_tier = hub_info.get("live_hub_tier")
         if isinstance(hub_email, str) and hub_email.strip().lower() == email.lower() and hub_tier in VALID_TIERS:
-            entry["hub_tier"] = hub_tier
-            entry["hub_tier_name"] = hub_info.get("live_hub_tier_name") or _tier_label(hub_tier)
+            cached_quota = _load_quota_cache().get("accounts", {})
+            q_entry = cached_quota.get(alias) if isinstance(cached_quota.get(alias), dict) else None
+            if not _hub_tier_contradicts_fresh_quota(
+                hub_tier,
+                q_entry,
+                email=email,
+                rhash=token_hash(clean),
+            ):
+                entry["hub_tier"] = hub_tier
+                entry["hub_tier_name"] = hub_info.get("live_hub_tier_name") or _tier_label(hub_tier)
+                entry["hub_tier_updated_at"] = now_iso
         meta[alias] = entry
         save_meta(meta)
         # Re-align local Keychain + token files so id_token_email and all stores match.
@@ -2285,10 +2422,16 @@ def _interactive_add_account(
                 print(f"Detected identical credential ({new_email}); saving to {alias}.")
 
             ensure_accounts_dir()
+            meta = load_meta()
+            prev_saved_email = _existing_alias_email(alias) or str((meta.get(alias) or {}).get("email") or "")
+            email_changed = bool(prev_saved_email) and prev_saved_email.strip().lower() != new_email.strip().lower()
+
             clean = {k: v for k, v in new_cred.items() if k != "writer_id"}
             write_secret_json(ACCOUNTS_DIR / f"{alias}.json", clean)
-            meta = load_meta()
             entry = dict(meta.get(alias) or {})
+            if email_changed:
+                _clear_rebound_alias_meta(entry)
+                _remove_quota_cache_aliases({alias})
             entry["email"] = new_email
             entry["updated_at"] = dt.datetime.now(dt.timezone.utc).isoformat()
             meta[alias] = entry
@@ -2348,39 +2491,76 @@ def cmd_rm(args: argparse.Namespace) -> int:
         if alias in meta:
             del meta[alias]
             save_meta(meta)
+        _remove_quota_cache_aliases({alias})
         print(f"[{self_host()}] Removed saved account: {alias} ({email})")
 
     me = self_host()
     if getattr(args, "all_hosts", False) or getattr(args, "hosts", None):
         hosts = [h for h in load_hosts(getattr(args, "hosts", None)) if h != me]
         remote_py = """
-import json, os, sys, tempfile
+import errno, fcntl, json, os, sys, tempfile
 from pathlib import Path
 
 p = json.load(sys.stdin)
 alias = p["alias"]
 acc_dir = Path.home() / ".gemini/antigravity-cli/accounts"
-removed = False
-target = acc_dir / f"{alias}.json"
-if target.exists():
-    target.unlink()
-    removed = True
-meta_path = acc_dir / ".meta.json"
-if meta_path.exists():
-    try:
-        meta = json.loads(meta_path.read_text(encoding="utf-8"))
-    except Exception:
-        meta = {}
-    if isinstance(meta, dict) and alias in meta:
-        del meta[alias]
-        fd, tmp = tempfile.mkstemp(prefix=".tmp-", dir=str(acc_dir))
-        os.fchmod(fd, 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            fh.write(json.dumps(meta, indent=2) + "\\n")
-        os.replace(tmp, meta_path)
-        os.chmod(meta_path, 0o600)
+acc_dir.mkdir(parents=True, exist_ok=True)
+lock_path = acc_dir / ".switch.lock"
+if lock_path.is_symlink():
+    raise SystemExit(f"Refusing symlink lock file: {lock_path}")
+lflags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+try:
+    lfd = os.open(lock_path, lflags, 0o600)
+except OSError as exc:
+    if exc.errno == errno.ELOOP:
+        raise SystemExit(f"Refusing symlink lock file: {lock_path}")
+    raise
+try:
+    os.fchmod(lfd, 0o600)
+    fcntl.flock(lfd, fcntl.LOCK_EX)
+    removed = False
+    target = acc_dir / f"{alias}.json"
+    if target.exists():
+        target.unlink()
         removed = True
-print("removed" if removed else "not-found")
+    meta_path = acc_dir / ".meta.json"
+    if meta_path.exists():
+        try:
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        except Exception:
+            meta = {}
+        if isinstance(meta, dict) and alias in meta:
+            del meta[alias]
+            fd, tmp = tempfile.mkstemp(prefix=".tmp-", dir=str(acc_dir))
+            os.fchmod(fd, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(json.dumps(meta, indent=2) + "\\n")
+            os.replace(tmp, meta_path)
+            os.chmod(meta_path, 0o600)
+            removed = True
+    xdg_cache = os.environ.get("XDG_CACHE_HOME", "").strip()
+    cache_base = Path(xdg_cache).expanduser() if xdg_cache else (Path.home() / ".cache")
+    q_path = cache_base / "agy-acct" / "quota.json"
+    if q_path.exists() and not q_path.is_symlink():
+        try:
+            qdata = json.loads(q_path.read_text(encoding="utf-8"))
+            qaccts = qdata.get("accounts") if isinstance(qdata, dict) else None
+            if isinstance(qaccts, dict) and alias in qaccts:
+                del qaccts[alias]
+                fdq, tmpq = tempfile.mkstemp(prefix=".tmp-", dir=str(q_path.parent))
+                os.fchmod(fdq, 0o600)
+                with os.fdopen(fdq, "w", encoding="utf-8") as fhq:
+                    fhq.write(json.dumps(qdata, indent=2) + "\\n")
+                os.replace(tmpq, q_path)
+                os.chmod(q_path, 0o600)
+        except Exception:
+            pass
+    print("removed" if removed else "not-found")
+finally:
+    try:
+        fcntl.flock(lfd, fcntl.LOCK_UN)
+    finally:
+        os.close(lfd)
 """.strip()
         failed = 0
         for host in hosts:
@@ -2422,7 +2602,7 @@ def _remote_py_exec(host: str, script: str, payload: dict[str, Any], timeout: in
 
 
 REMOTE_SYNC_PY = """
-import datetime as dt, hashlib, json, os, sys, tempfile
+import datetime as dt, errno, fcntl, hashlib, json, os, sys, tempfile
 from pathlib import Path
 
 p = json.load(sys.stdin)
@@ -2430,13 +2610,16 @@ force = bool(p.get("force"))
 acc_dir = Path.home() / ".gemini/antigravity-cli/accounts"
 acc_dir.mkdir(parents=True, exist_ok=True)
 os.chmod(acc_dir, 0o700)
-meta_path = acc_dir / ".meta.json"
+lock_path = acc_dir / ".switch.lock"
+if lock_path.is_symlink():
+    raise SystemExit(f"Refusing symlink lock file: {lock_path}")
+lflags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
 try:
-    meta = json.loads(meta_path.read_text(encoding="utf-8")) if meta_path.exists() else {}
-    if not isinstance(meta, dict):
-        meta = {}
-except Exception:
-    meta = {}
+    lfd = os.open(lock_path, lflags, 0o600)
+except OSError as exc:
+    if exc.errno == errno.ELOOP:
+        raise SystemExit(f"Refusing symlink lock file: {lock_path}")
+    raise
 
 def rt_hash(obj):
     rt = (obj.get("token") or {}).get("refresh_token", "")
@@ -2464,58 +2647,103 @@ def w(dst, obj):
     os.replace(tmp, dst)
     os.chmod(dst, 0o600)
 
-synced = 0
-up_to_date = 0
-kept_newer = 0
-results = {}
-meta_changed = False
-for item in p["items"]:
-    alias = item["alias"]
-    inc_tok = item["token"]
-    inc_meta = {
-        "email": inc_tok.get("id_token_email"),
-        "updated_at": (item.get("meta") or {}).get("updated_at") or dt.datetime.now(dt.timezone.utc).isoformat(),
-    }
-    target = acc_dir / f"{alias}.json"
-    if target.exists():
-        try:
-            cur_tok = json.loads(target.read_text(encoding="utf-8"))
-        except Exception:
-            cur_tok = None
-        if isinstance(cur_tok, dict) and rt_hash(cur_tok) == rt_hash(inc_tok):
-            up_to_date += 1
-            results[alias] = "up-to-date"
-            cur_meta = meta.get(alias, {})
-            if not isinstance(cur_meta, dict) or "updated_at" not in cur_meta or "plan" in cur_meta or "source" in cur_meta:
-                preserved = {k: v for k, v in (cur_meta.items() if isinstance(cur_meta, dict) else []) if k not in ("plan", "source")}
-                preserved["email"] = inc_meta["email"]
-                preserved["updated_at"] = preserved.get("updated_at") or inc_meta["updated_at"]
-                meta[alias] = preserved
-                meta_changed = True
-            continue
-        if not force:
-            cur_ts = parse_ts((meta.get(alias) or {}).get("updated_at"))
-            if cur_ts is None:
-                cur_ts = dt.datetime.fromtimestamp(target.stat().st_mtime, tz=dt.timezone.utc)
-            inc_ts = parse_ts(inc_meta.get("updated_at"))
-            if inc_ts is not None and cur_ts > inc_ts:
-                kept_newer += 1
-                results[alias] = "kept-newer"
+try:
+    os.fchmod(lfd, 0o600)
+    fcntl.flock(lfd, fcntl.LOCK_EX)
+    meta_path = acc_dir / ".meta.json"
+    try:
+        meta = json.loads(meta_path.read_text(encoding="utf-8")) if meta_path.exists() else {}
+        if not isinstance(meta, dict):
+            meta = {}
+    except Exception:
+        meta = {}
+
+    synced = 0
+    up_to_date = 0
+    kept_newer = 0
+    results = {}
+    meta_changed = False
+    purged_quota_aliases = set()
+    for item in p["items"]:
+        alias = item["alias"]
+        inc_tok = item["token"]
+        inc_email = str(inc_tok.get("id_token_email") or "").strip()
+        inc_meta = {
+            "email": inc_tok.get("id_token_email"),
+            "updated_at": (item.get("meta") or {}).get("updated_at") or dt.datetime.now(dt.timezone.utc).isoformat(),
+        }
+        target = acc_dir / f"{alias}.json"
+        cur_tok = None
+        if target.exists():
+            try:
+                cur_tok = json.loads(target.read_text(encoding="utf-8"))
+            except Exception:
+                cur_tok = None
+            if isinstance(cur_tok, dict) and rt_hash(cur_tok) == rt_hash(inc_tok):
+                up_to_date += 1
+                results[alias] = "up-to-date"
+                cur_meta = meta.get(alias, {})
+                if not isinstance(cur_meta, dict) or "updated_at" not in cur_meta or "plan" in cur_meta or "source" in cur_meta:
+                    preserved = {k: v for k, v in (cur_meta.items() if isinstance(cur_meta, dict) else []) if k not in ("plan", "source")}
+                    preserved["email"] = inc_meta["email"]
+                    preserved["updated_at"] = preserved.get("updated_at") or inc_meta["updated_at"]
+                    meta[alias] = preserved
+                    meta_changed = True
                 continue
+            if not force:
+                cur_ts = parse_ts((meta.get(alias) or {}).get("updated_at"))
+                if cur_ts is None:
+                    cur_ts = dt.datetime.fromtimestamp(target.stat().st_mtime, tz=dt.timezone.utc)
+                inc_ts = parse_ts(inc_meta.get("updated_at"))
+                if inc_ts is not None and cur_ts > inc_ts:
+                    kept_newer += 1
+                    results[alias] = "kept-newer"
+                    continue
 
-    w(target, inc_tok)
-    prev_m = meta.get(alias, {})
-    merged_m = {k: v for k, v in (prev_m.items() if isinstance(prev_m, dict) else []) if k not in ("plan", "source")}
-    merged_m.update(inc_meta)
-    meta[alias] = merged_m
-    synced += 1
-    results[alias] = "synced"
-    meta_changed = True
+        prev_m = meta.get(alias, {})
+        prev_email = str((cur_tok.get("id_token_email") if isinstance(cur_tok, dict) else None) or (prev_m.get("email") if isinstance(prev_m, dict) else None) or "").strip()
+        email_changed = bool(prev_email) and bool(inc_email) and prev_email.lower() != inc_email.lower()
 
-if meta_changed or not meta_path.exists():
-    w(meta_path, meta)
+        w(target, inc_tok)
+        strip_keys = {"plan", "source"}
+        if email_changed:
+            strip_keys.update({"hub_tier", "hub_tier_name", "hub_tier_updated_at", "tier_override", "note", "disabled"})
+            purged_quota_aliases.add(alias)
+        merged_m = {k: v for k, v in (prev_m.items() if isinstance(prev_m, dict) else []) if k not in strip_keys}
+        merged_m.update(inc_meta)
+        meta[alias] = merged_m
+        synced += 1
+        results[alias] = "synced"
+        meta_changed = True
 
-print(json.dumps({"synced": synced, "up_to_date": up_to_date, "kept_newer": kept_newer, "results": results}))
+    if meta_changed or not meta_path.exists():
+        w(meta_path, meta)
+
+    if purged_quota_aliases:
+        xdg_cache = os.environ.get("XDG_CACHE_HOME", "").strip()
+        cache_base = Path(xdg_cache).expanduser() if xdg_cache else (Path.home() / ".cache")
+        q_path = cache_base / "agy-acct" / "quota.json"
+        if q_path.exists() and not q_path.is_symlink():
+            try:
+                qdata = json.loads(q_path.read_text(encoding="utf-8"))
+                qaccts = qdata.get("accounts") if isinstance(qdata, dict) else None
+                if isinstance(qaccts, dict):
+                    q_changed = False
+                    for al in purged_quota_aliases:
+                        if al in qaccts:
+                            del qaccts[al]
+                            q_changed = True
+                    if q_changed:
+                        w(q_path, qdata)
+            except Exception:
+                pass
+
+    print(json.dumps({"synced": synced, "up_to_date": up_to_date, "kept_newer": kept_newer, "results": results}))
+finally:
+    try:
+        fcntl.flock(lfd, fcntl.LOCK_UN)
+    finally:
+        os.close(lfd)
 """.strip()
 
 
@@ -2580,9 +2808,17 @@ try:
         rcfg = {}
 except Exception:
     rcfg = {}
-rcfg["self_host"] = p["self_host"]
-if not rcfg.get("hosts"):
-    rcfg["hosts"] = [p["self_host"]]
+raw_hosts = rcfg.get("hosts")
+hosts_list = [str(h).strip() for h in raw_hosts if isinstance(h, str) and str(h).strip()] if isinstance(raw_hosts, list) else []
+cur_self = str(rcfg.get("self_host") or "").strip()
+if cur_self and cur_self in hosts_list:
+    rcfg["self_host"] = cur_self
+    rcfg["hosts"] = hosts_list
+else:
+    rcfg["self_host"] = p["self_host"]
+    if p["self_host"] not in hosts_list:
+        hosts_list.insert(0, p["self_host"])
+    rcfg["hosts"] = hosts_list
 if not rcfg.get("launchd_label") and p.get("launchd_label"):
     rcfg["launchd_label"] = p["launchd_label"]
 fd2, tmp2 = tempfile.mkstemp(prefix=".tmp-", dir=str(cfg_path.parent))
@@ -2599,7 +2835,7 @@ if platform.system() == "Darwin":
         raise SystemExit((r.stderr or r.stdout).strip())
     aqua = r.stdout.strip() or "aqua-ok"
 
-print(json.dumps({"host": p["self_host"], "os": platform.system(), "detail": aqua}))
+print(json.dumps({"host": rcfg["self_host"], "os": platform.system(), "detail": aqua}))
 """.strip()
     out = _remote_py_exec(canon, remote_py, payload, timeout=25)
     info = json.loads(out)
@@ -2794,28 +3030,10 @@ def cmd_all_status(args: argparse.Namespace) -> int:
     me = self_host()
     cfg = load_config()
     hosts = load_hosts(args.hosts)
-    summary_rows: list[dict[str, Any]] = []
-    failed = 0
+    is_json = bool(getattr(args, "json", False))
 
-    for host in hosts:
-        is_self = host == me
-        target = None if is_self else ssh_target_for(host, cfg=cfg)
-        if not getattr(args, "json", False):
-            tag = " (this host)" if is_self else f" (ssh {target})"
-            print(f"=== {host}{tag} ===")
-
-        if is_self:
-            data = collect_status_data()
-            data["host"] = host
-            data["ssh_target"] = None
-            data["reachable"] = True
-            summary_rows.append(data)
-            if not getattr(args, "json", False):
-                _print_status_block(data)
-            if data["warnings"]:
-                failed += 1
-            continue
-
+    def _query_remote(host: str) -> tuple[dict[str, Any], bool, str | None]:
+        target = ssh_target_for(host, cfg=cfg)
         try:
             proc = ssh_run(host, "~/.local/bin/agy-acct status --json", timeout=25)
             raw = proc.stdout.strip()
@@ -2824,41 +3042,31 @@ def cmd_all_status(args: argparse.Namespace) -> int:
                 parsed["host"] = host
                 parsed["ssh_target"] = target
                 parsed["reachable"] = True
-                summary_rows.append(parsed)
-                if not getattr(args, "json", False):
-                    _print_status_block(parsed)
-                if proc.returncode != 0:
-                    failed += 1
-            else:
-                out = (proc.stdout or proc.stderr).strip()
-                if not getattr(args, "json", False):
-                    print(out)
-                summary_rows.append({
-                    "host": host,
-                    "ssh_target": target,
-                    "reachable": proc.returncode == 0,
-                    "active_email": None,
-                    "rt_hash": "-",
-                    "app2_runtime": "legacy/non-json",
-                    "ide_pids": [],
-                    "ide_version": None,
-                    "hub_pids": [],
-                    "live_hub_email": None,
-                    "live_hub_tier": None,
-                    "live_hub_tier_name": None,
-                    "active_trajectories": 0,
-                    "client_busy": False,
-                    "identity_confirmed": False,
-                    "warnings": [out] if proc.returncode != 0 else [],
-                    "notes": [],
-                })
-                if proc.returncode != 0:
-                    failed += 1
+                return parsed, (proc.returncode != 0), None
+            out = (proc.stdout or proc.stderr).strip()
+            row = {
+                "host": host,
+                "ssh_target": target,
+                "reachable": proc.returncode == 0,
+                "active_email": None,
+                "rt_hash": "-",
+                "app2_runtime": "legacy/non-json",
+                "ide_pids": [],
+                "ide_version": None,
+                "hub_pids": [],
+                "live_hub_email": None,
+                "live_hub_tier": None,
+                "live_hub_tier_name": None,
+                "active_trajectories": 0,
+                "client_busy": False,
+                "identity_confirmed": False,
+                "warnings": [out] if proc.returncode != 0 else [],
+                "notes": [],
+            }
+            return row, (proc.returncode != 0), out
         except Exception as exc:
             err = str(exc).strip()
-            if not getattr(args, "json", False):
-                print(f"UNREACHABLE: {err}")
-            summary_rows.append({
+            row = {
                 "host": host,
                 "ssh_target": target,
                 "reachable": False,
@@ -2876,10 +3084,48 @@ def cmd_all_status(args: argparse.Namespace) -> int:
                 "identity_confirmed": False,
                 "warnings": [err],
                 "notes": [],
-            })
-            failed += 1
+            }
+            return row, True, f"UNREACHABLE: {err}"
 
-    if getattr(args, "json", False):
+    remote_hosts = [h for h in hosts if h != me]
+    results_by_host: dict[str, tuple[dict[str, Any], bool, str | None]] = {}
+
+    if remote_hosts:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, len(remote_hosts))) as pool:
+            future_map = {pool.submit(_query_remote, h): h for h in remote_hosts}
+            if me in hosts:
+                data = collect_status_data()
+                data["host"] = me
+                data["ssh_target"] = None
+                data["reachable"] = True
+                results_by_host[me] = (data, bool(data["warnings"]), None)
+            for fut, h in future_map.items():
+                results_by_host[h] = fut.result()
+    elif me in hosts:
+        data = collect_status_data()
+        data["host"] = me
+        data["ssh_target"] = None
+        data["reachable"] = True
+        results_by_host[me] = (data, bool(data["warnings"]), None)
+
+    summary_rows: list[dict[str, Any]] = []
+    failed = 0
+    for host in hosts:
+        row, row_failed, raw_text = results_by_host[host]
+        summary_rows.append(row)
+        if row_failed:
+            failed += 1
+        if not is_json:
+            is_self = host == me
+            target = row.get("ssh_target")
+            tag = " (this host)" if is_self else f" (ssh {target})"
+            print(f"=== {host}{tag} ===")
+            if raw_text is not None:
+                print(raw_text)
+            else:
+                _print_status_block(row)
+
+    if is_json:
         print(json.dumps(summary_rows, ensure_ascii=False, indent=2))
         return 1 if failed else 0
 
@@ -3079,6 +3325,9 @@ def cmd_meta(args: argparse.Namespace) -> int:
                 t_norm = str(tier_arg).strip().lower()
                 if t_norm == "auto":
                     entry.pop("tier_override", None)
+                    entry.pop("hub_tier", None)
+                    entry.pop("hub_tier_name", None)
+                    entry.pop("hub_tier_updated_at", None)
                 elif t_norm in VALID_TIERS:
                     entry["tier_override"] = t_norm
                 else:
@@ -3089,7 +3338,8 @@ def cmd_meta(args: argparse.Namespace) -> int:
         entry = dict(load_meta().get(alias) or {})
 
     cached_quota = _load_quota_cache().get("accounts", {})
-    q_entry = cached_quota.get(alias) if isinstance(cached_quota.get(alias), dict) else None
+    raw_q_entry = cached_quota.get(alias) if isinstance(cached_quota.get(alias), dict) else None
+    q_entry = raw_q_entry if _quota_entry_matches_account(raw_q_entry, email=email, rhash=token_hash(obj)) else None
     tier, tier_label, tier_source = infer_account_tier(entry, q_entry)
     raw_override = str(entry.get("tier_override") or "").strip().lower()
     tier_override = raw_override if raw_override in VALID_TIERS else None
@@ -3185,12 +3435,24 @@ def cmd_config_import(args: argparse.Namespace) -> int:
     new_cfg: dict[str, Any] | None = None
     if isinstance(raw_cfg, dict):
         base = load_config()
+        # Parse and validate imported host_aliases FIRST so pre-existing local host_aliases never pollute imported fields.
+        imported_aliases: dict[str, str] = {}
+        if isinstance(raw_cfg.get("host_aliases"), dict):
+            no_alias_cfg: dict[str, Any] = {"host_aliases": {}}
+            for k, v in raw_cfg["host_aliases"].items():
+                ak = str(k).strip().lower()
+                if not ak or not HOST_TOKEN_RE.match(ak):
+                    raise ValueError(f"Invalid host alias {k!r}")
+                imported_aliases[ak] = validate_host_token(str(v).strip(), cfg=no_alias_cfg)
+            base["host_aliases"] = imported_aliases
+        import_norm_cfg: dict[str, Any] = {"host_aliases": imported_aliases}
+
         if isinstance(raw_cfg.get("self_host"), str) and raw_cfg["self_host"].strip():
-            base["self_host"] = validate_host_token(raw_cfg["self_host"].strip(), cfg=base)
+            base["self_host"] = validate_host_token(raw_cfg["self_host"].strip(), cfg=import_norm_cfg)
         if isinstance(raw_cfg.get("hosts"), list) and raw_cfg["hosts"]:
             cleaned_hosts: list[str] = []
             for h in raw_cfg["hosts"]:
-                canon = validate_host_token(str(h).strip(), cfg=base)
+                canon = validate_host_token(str(h).strip(), cfg=import_norm_cfg)
                 if canon not in cleaned_hosts:
                     cleaned_hosts.append(canon)
             if base["self_host"] not in cleaned_hosts:
@@ -3199,20 +3461,12 @@ def cmd_config_import(args: argparse.Namespace) -> int:
         if isinstance(raw_cfg.get("ssh_targets"), dict):
             cleaned_targets: dict[str, str] = {}
             for k, v in raw_cfg["ssh_targets"].items():
-                hk = validate_host_token(str(k).strip(), cfg=base)
+                hk = validate_host_token(str(k).strip(), cfg=import_norm_cfg)
                 tv = str(v).strip()
                 if not HOST_TOKEN_RE.match(tv):
                     raise ValueError(f"Invalid ssh_target {tv!r} for host {hk!r}")
                 cleaned_targets[hk] = tv
             base["ssh_targets"] = cleaned_targets
-        if isinstance(raw_cfg.get("host_aliases"), dict):
-            cleaned_aliases: dict[str, str] = {}
-            for k, v in raw_cfg["host_aliases"].items():
-                ak = str(k).strip().lower()
-                if not ak or not HOST_TOKEN_RE.match(ak):
-                    raise ValueError(f"Invalid host alias {k!r}")
-                cleaned_aliases[ak] = validate_host_token(str(v).strip(), cfg=base)
-            base["host_aliases"] = cleaned_aliases
         if isinstance(raw_cfg.get("launchd_label"), str) and raw_cfg["launchd_label"].strip():
             lbl = raw_cfg["launchd_label"].strip()
             if not LABEL_RE.match(lbl):
@@ -3501,15 +3755,22 @@ def _persist_rotated_token(alias: str, orig_obj: dict[str, Any], updated_cred: d
     if not merged_obj.get("auth_method") and updated_cred.get("auth_method"):
         merged_obj["auth_method"] = updated_cred.get("auth_method")
 
-    with acquire_switch_lock():
-        with _QUOTA_META_LOCK:
-            write_secret_json(ACCOUNTS_DIR / f"{alias}.json", merged_obj)
-            meta = load_meta()
-            entry = dict(meta.get(alias) or {})
-            entry["email"] = str(merged_obj.get("id_token_email", entry.get("email", "")))
-            entry["updated_at"] = dt.datetime.now(dt.timezone.utc).isoformat()
-            meta[alias] = entry
-            save_meta(meta)
+    for attempt in range(10):
+        try:
+            with acquire_switch_lock():
+                with _QUOTA_META_LOCK:
+                    write_secret_json(ACCOUNTS_DIR / f"{alias}.json", merged_obj)
+                    meta = load_meta()
+                    entry = dict(meta.get(alias) or {})
+                    entry["email"] = str(merged_obj.get("id_token_email", entry.get("email", "")))
+                    entry["updated_at"] = dt.datetime.now(dt.timezone.utc).isoformat()
+                    meta[alias] = entry
+                    save_meta(meta)
+            return True, cand_hash
+        except LockContentionError:
+            if attempt == 9:
+                raise
+            time.sleep(0.05)
     return True, cand_hash
 
 
@@ -3543,6 +3804,19 @@ def _run_agy_usage_isolated(
             "AGY_CLI_FORCE_FILE_TOKEN_STORAGE": "1",
             "AGY_CLI_DISABLE_AUTO_UPDATE": "1",
         }
+        for proxy_key in (
+            "HTTP_PROXY",
+            "HTTPS_PROXY",
+            "ALL_PROXY",
+            "NO_PROXY",
+            "http_proxy",
+            "https_proxy",
+            "all_proxy",
+            "no_proxy",
+        ):
+            proxy_val = os.environ.get(proxy_key)
+            if proxy_val:
+                env[proxy_key] = proxy_val
         groups, err, needs_login = _execute_agy_usage(cwd=tmp, env=env, timeout=timeout, fetched_at=fetched_at)
 
         token_rotated = False
@@ -3603,6 +3877,32 @@ def _run_agy_usage_live(
     }
 
 
+@contextlib.contextmanager
+def _acquire_quota_cache_lock() -> Iterator[None]:
+    """Serialize read-modify-write updates to quota.json without racing concurrent processes."""
+    lock_path = quota_cache_path().parent / ".quota.lock"
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    os.chmod(lock_path.parent, 0o700)
+    if lock_path.is_symlink():
+        raise RuntimeError(f"Refusing symlink lock file: {lock_path}")
+    flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(lock_path, flags, 0o600)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise RuntimeError(f"Refusing symlink lock file: {lock_path}") from exc
+        raise
+    try:
+        os.fchmod(fd, 0o600)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+
+
 def _load_quota_cache() -> dict[str, Any]:
     path = quota_cache_path()
     if not path.exists():
@@ -3621,6 +3921,26 @@ def _save_quota_cache(cache_data: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     os.chmod(path.parent, 0o700)
     write_secret_json(path, cache_data)
+
+
+def _remove_quota_cache_aliases(aliases: set[str]) -> None:
+    """Best-effort removal of deleted/rebound aliases from local quota.json."""
+    if not aliases or not quota_cache_path().exists():
+        return
+    try:
+        with _acquire_quota_cache_lock():
+            cache_data = _load_quota_cache()
+            accts = dict(cache_data.get("accounts") or {})
+            changed = False
+            for al in aliases:
+                if al in accts:
+                    del accts[al]
+                    changed = True
+            if changed:
+                cache_data["accounts"] = accts
+                _save_quota_cache(cache_data)
+    except Exception:
+        pass
 
 
 def _format_quota_countdown(reset_time: str | None, now: dt.datetime | None = None) -> str:
@@ -3981,16 +4301,20 @@ def cmd_quota(args: argparse.Namespace) -> int:
     for alias, obj, _meta in targets:
         email = str(obj.get("id_token_email", ""))
         rhash = token_hash(obj)
-        prev = cached_accounts.get(alias) if isinstance(cached_accounts.get(alias), dict) else None
+        raw_prev = cached_accounts.get(alias) if isinstance(cached_accounts.get(alias), dict) else None
+        prev = raw_prev if _quota_entry_matches_account(raw_prev, email=email, rhash=rhash) else None
         can_reuse = False
-        if not force_refresh and prev and prev.get("ok") and prev.get("rt_hash") == rhash:
+        if not force_refresh and prev and (prev.get("ok") or prev.get("stale")) and prev.get("rt_hash") == rhash:
             fetched_dt = _parse_iso_dt(prev.get("fetched_at"))
             if fetched_dt is not None and (now - fetched_dt).total_seconds() < max_age:
                 can_reuse = True
         if can_reuse and prev is not None:
             reused = dict(prev)
+            was_stale = bool(prev.get("stale", False))
             reused["from_cache"] = True
-            reused["stale"] = False
+            reused["stale"] = was_stale
+            if was_stale:
+                reused["ok"] = False
             reused["token_rotated"] = False
             reused["groups"] = _ensure_groups_have_pools(
                 reused.get("groups") or [],
@@ -4010,8 +4334,9 @@ def cmd_quota(args: argparse.Namespace) -> int:
         else:
             raw = _run_agy_usage_isolated(alias, obj, timeout=timeout, fetched_at=fetched_at)
 
-        prev = cached_accounts.get(alias) if isinstance(cached_accounts.get(alias), dict) else None
-        if not raw["ok"] and prev and prev.get("ok") and prev.get("groups"):
+        raw_prev = cached_accounts.get(alias) if isinstance(cached_accounts.get(alias), dict) else None
+        prev = raw_prev if _quota_entry_matches_account(raw_prev, email=email, rhash=token_hash(obj)) else None
+        if not raw["ok"] and prev and (prev.get("ok") or prev.get("stale")) and prev.get("groups"):
             prev_fetched_at = prev.get("fetched_at") or fetched_at
             entry = {
                 "alias": alias,
@@ -4044,15 +4369,36 @@ def cmd_quota(args: argparse.Namespace) -> int:
             }
         return alias, entry
 
+    fetched_entries: dict[str, dict[str, Any]] = {}
     if to_fetch:
         with concurrent.futures.ThreadPoolExecutor(max_workers=min(jobs, len(to_fetch))) as pool:
             for alias, entry in pool.map(_fetch_one, to_fetch):
                 results_by_alias[alias] = entry
-                if entry["ok"] or not (isinstance(cached_accounts.get(alias), dict) and cached_accounts[alias].get("ok")):
-                    cached_accounts[alias] = entry
+                fetched_entries[alias] = entry
+
+    is_full_run = not bool(requested)
+    has_orphans = is_full_run and bool(set(cached_accounts.keys()) - {al for al, _, _ in all_rows})
+    if fetched_entries or has_orphans:
+        with _acquire_quota_cache_lock():
+            latest_cache = _load_quota_cache()
+            latest_accounts: dict[str, Any] = dict(latest_cache.get("accounts") or {})
+            current_saved = {al for al, _, _ in list_saved_accounts()}
+            cache_changed = False
+
+            for alias, entry in fetched_entries.items():
+                if alias not in current_saved:
+                    continue
+                prev_latest = latest_accounts.get(alias) if isinstance(latest_accounts.get(alias), dict) else None
+                prev_matches = _quota_entry_matches_account(
+                    prev_latest,
+                    email=str(entry.get("email") or ""),
+                    rhash=str(entry.get("rt_hash") or ""),
+                )
+                if entry["ok"] or not (prev_matches and prev_latest and (prev_latest.get("ok") or prev_latest.get("stale")) and prev_latest.get("groups")):
+                    latest_accounts[alias] = entry
                 else:
-                    # Keep prior ok groups in cache while preserving last error metadata separately
-                    kept = dict(cached_accounts[alias])
+                    kept = dict(prev_latest)
+                    kept["ok"] = False
                     kept["stale"] = True
                     kept["error"] = entry["error"]
                     kept["needs_login"] = entry["needs_login"]
@@ -4060,10 +4406,56 @@ def cmd_quota(args: argparse.Namespace) -> int:
                         kept.get("groups") or [],
                         fetched_at=kept.get("fetched_at"),
                     )
-                    cached_accounts[alias] = kept
+                    latest_accounts[alias] = kept
+                cache_changed = True
 
-        cache_data["accounts"] = cached_accounts
-        _save_quota_cache(cache_data)
+            if is_full_run:
+                for stale_alias in list(latest_accounts.keys()):
+                    if stale_alias not in current_saved:
+                        del latest_accounts[stale_alias]
+                        cache_changed = True
+
+            if cache_changed:
+                latest_cache["accounts"] = latest_accounts
+                _save_quota_cache(latest_cache)
+
+    # Clear stale contradicting hub_tier in .meta.json after fresh ok fetches (BUG-01)
+    fresh_ok_signals: dict[str, tuple[str, dt.datetime | None]] = {}
+    for alias, entry in fetched_entries.items():
+        if entry.get("ok") and not entry.get("stale"):
+            sig = _quota_structural_tier_signal(entry)
+            if sig in ("paid", "free"):
+                fresh_ok_signals[alias] = (sig, _parse_iso_dt(entry.get("fetched_at")))
+    if fresh_ok_signals:
+        try:
+            with acquire_switch_lock():
+                meta_cur = load_meta()
+                meta_dirty = False
+                for alias, (sig, q_dt) in fresh_ok_signals.items():
+                    m_cur = meta_cur.get(alias)
+                    if not isinstance(m_cur, dict):
+                        continue
+                    raw_hub = str(m_cur.get("hub_tier") or "").strip().lower()
+                    hub_dt = _parse_iso_dt(m_cur.get("hub_tier_updated_at"))
+                    contradicts = (raw_hub == "free" and sig == "paid") or (
+                        raw_hub in ("pro", "ultra")
+                        and sig == "free"
+                        and q_dt is not None
+                        and (hub_dt is None or q_dt > hub_dt)
+                    )
+                    if contradicts:
+                        updated_m = dict(m_cur)
+                        updated_m.pop("hub_tier", None)
+                        updated_m.pop("hub_tier_name", None)
+                        updated_m.pop("hub_tier_updated_at", None)
+                        meta_cur[alias] = updated_m
+                        meta_dirty = True
+                if meta_dirty:
+                    save_meta(meta_cur)
+        except LockContentionError:
+            pass
+        except Exception:
+            pass
 
     meta_map = load_meta()
     ordered_accounts: list[dict[str, Any]] = []
@@ -4169,6 +4561,113 @@ def stats_cache_path() -> Path:
     cache_root = os.environ.get("XDG_CACHE_HOME")
     base = Path(cache_root) if cache_root else (Path.home() / ".cache")
     return base / "agy-acct" / "stats.json"
+
+
+def remote_stats_cache_path() -> Path:
+    cache_root = os.environ.get("XDG_CACHE_HOME")
+    base = Path(cache_root) if cache_root else (Path.home() / ".cache")
+    return base / "agy-acct" / "remote_stats.json"
+
+
+_LOG_HIST_BASE = 1.02
+_LOG_HIST_DENOM = math.log(_LOG_HIST_BASE)
+_SQLITE_MAGIC = b"SQLite format 3\x00"
+
+
+def local_machine_id() -> str:
+    """Return a non-secret 12-char hex host fingerprint for cross-host deduplication.
+
+    Resolution order:
+      1. /etc/machine-id
+      2. /var/lib/dbus/machine-id
+      3. macOS IOPlatformUUID (via ioreg)
+      4. fallback host:<fqdn>
+    """
+    for candidate in (Path("/etc/machine-id"), Path("/var/lib/dbus/machine-id")):
+        try:
+            if candidate.is_file():
+                raw = candidate.read_text(encoding="utf-8", errors="ignore").strip()
+                if raw:
+                    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:12]
+        except OSError:
+            pass
+
+    if is_macos():
+        try:
+            proc = subprocess.run(
+                ["/usr/sbin/ioreg", "-rd1", "-c", "IOPlatformExpertDevice"],
+                text=True,
+                capture_output=True,
+                timeout=3,
+            )
+            if proc.returncode == 0 and proc.stdout:
+                m = re.search(r'"IOPlatformUUID"\s*=\s*"([^"]+)"', proc.stdout)
+                if m and m.group(1).strip():
+                    return hashlib.sha256(m.group(1).strip().encode("utf-8")).hexdigest()[:12]
+        except Exception:
+            pass
+
+    fallback = f"host:{socket.getfqdn()}"
+    return hashlib.sha256(fallback.encode("utf-8")).hexdigest()[:12]
+
+
+def _log_hist_add(hist: dict[str, int], val: float) -> None:
+    if isinstance(val, (int, float)) and math.isfinite(val) and val > 0:
+        key = str(round(math.log(float(val)) / _LOG_HIST_DENOM))
+        hist[key] = hist.get(key, 0) + 1
+
+
+def _merge_log_hists(target: dict[str, int], incoming: Any) -> None:
+    if not isinstance(incoming, dict):
+        return
+    for raw_k, raw_v in incoming.items():
+        try:
+            k_int = int(str(raw_k).strip())
+            v_int = int(raw_v)
+        except (TypeError, ValueError):
+            continue
+        if v_int > 0:
+            k_str = str(k_int)
+            target[k_str] = target.get(k_str, 0) + v_int
+
+
+def _median_from_log_hist(hist: dict[str, int]) -> float | None:
+    items: list[tuple[int, int]] = []
+    total = 0
+    for raw_k, raw_v in hist.items():
+        try:
+            k_int = int(str(raw_k).strip())
+            v_int = int(raw_v)
+        except (TypeError, ValueError):
+            continue
+        if v_int > 0:
+            items.append((k_int, v_int))
+            total += v_int
+    if total <= 0:
+        return None
+    items.sort(key=lambda pair: pair[0])
+
+    def _value_at_rank(rank_1based: int) -> float:
+        acc = 0
+        for bin_idx, cnt in items:
+            acc += cnt
+            if acc >= rank_1based:
+                return _LOG_HIST_BASE ** bin_idx
+        return _LOG_HIST_BASE ** items[-1][0]
+
+    if total % 2 == 1:
+        med = _value_at_rank(total // 2 + 1)
+    else:
+        med = 0.5 * (_value_at_rank(total // 2) + _value_at_rank(total // 2 + 1))
+    return round(med, 1)
+
+
+def _has_sqlite_magic(db_path: Path) -> bool:
+    try:
+        with db_path.open("rb") as fh:
+            return fh.read(16) == _SQLITE_MAGIC
+    except OSError:
+        return False
 
 
 def _pb_read_varint(buf: bytes, pos: int) -> tuple[int, int] | None:
@@ -4495,36 +4994,63 @@ def _save_stats_cache(cache: dict[str, Any]) -> None:
     write_secret_json(path, cache)
 
 
+def _load_remote_stats_cache() -> dict[str, Any]:
+    path = remote_stats_cache_path()
+    if not path.exists():
+        return {"version": 1, "host_machine_ids": {}, "reports": {}}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(data, dict) and data.get("version") == 1:
+            hmids = data.get("host_machine_ids")
+            reps = data.get("reports")
+            return {
+                "version": 1,
+                "host_machine_ids": dict(hmids) if isinstance(hmids, dict) else {},
+                "reports": dict(reps) if isinstance(reps, dict) else {},
+            }
+    except Exception:
+        pass
+    return {"version": 1, "host_machine_ids": {}, "reports": {}}
+
+
+def _save_remote_stats_cache(cache: dict[str, Any]) -> None:
+    path = remote_stats_cache_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    os.chmod(path.parent, 0o700)
+    write_secret_json(path, cache)
+
+
 def collect_local_stats(
     days: str = "7",
     *,
     conversations_dir: Path | None = None,
     now: dt.datetime | None = None,
+    include_hist: bool = False,
 ) -> dict[str, Any]:
-    """Scan local Antigravity conversation SQLite DBs offline with incremental caching."""
+    """Scan local Antigravity conversation SQLite DBs offline with incremental caching.
+
+    When `conversations_dir` is omitted, scans both `~/.gemini/antigravity/conversations`
+    and `~/.gemini/antigravity-cli/conversations` (deduped by filename/UUID; strictly
+    excluding `antigravity-ide`). When `conversations_dir` is explicitly provided,
+    scans only that directory for strict test isolation.
+    """
     days_str = str(days).strip().lower()
     if days_str not in ("7", "30", "all"):
         raise ValueError(f"Unsupported --days value: {days!r} (expected 7, 30, or all)")
 
     ref_now = now or dt.datetime.now(dt.timezone.utc)
     cutoff_ts: float | None = None if days_str == "all" else (ref_now.timestamp() - int(days_str) * 86400.0)
-    cdir = conversations_dir if conversations_dir is not None else CONVERSATIONS_DIR
+    scan_dirs = [conversations_dir] if conversations_dir is not None else [CONVERSATIONS_DIR, CLI_CONVERSATIONS_DIR]
 
     cache = _load_stats_cache()
     cached_files: dict[str, Any] = dict(cache.get("files") or {})
     cache_dirty = False
 
-    existing_names: set[str] = set()
-    conversations_scanned = 0
-    generations_count = 0
-    total_input = 0
-    total_output = 0
-    total_cache_read = 0
-    all_ttfts: list[float] = []
-    all_tps: list[float] = []
-    per_model: dict[str, dict[str, Any]] = {}
-
-    if cdir.is_dir():
+    # Collect unique conversation DBs by filename (UUID), keeping the freshest copy if duplicated across dirs
+    db_candidates: dict[str, tuple[Path, int, int, int, int, float]] = {}
+    for cdir in scan_dirs:
+        if not cdir.is_dir():
+            continue
         for db_path in sorted(cdir.glob("*.db")):
             try:
                 if db_path.is_symlink():
@@ -4536,7 +5062,6 @@ def collect_local_stats(
                 continue
 
             name = db_path.name
-            existing_names.add(name)
             db_mtime_ns = int(st.st_mtime_ns)
             db_size = int(st.st_size)
             wal_path = Path(f"{db_path}-wal")
@@ -4552,67 +5077,95 @@ def collect_local_stats(
                     pass
 
             effective_mtime = max(st.st_mtime, wal_mtime_ns / 1_000_000_000.0 if wal_mtime_ns else 0.0)
-            if cutoff_ts is not None and effective_mtime < cutoff_ts:
-                continue
+            prev_cand = db_candidates.get(name)
+            if prev_cand is None or effective_mtime > prev_cand[5]:
+                db_candidates[name] = (db_path, db_mtime_ns, db_size, wal_mtime_ns, wal_size, effective_mtime)
 
-            fingerprint = [db_mtime_ns, db_size, wal_mtime_ns, wal_size]
-            cached_entry = cached_files.get(name)
-            if (
-                isinstance(cached_entry, dict)
-                and cached_entry.get("key") == fingerprint
-                and isinstance(cached_entry.get("records"), list)
-            ):
-                records = cached_entry["records"]
+    existing_names = set(db_candidates.keys())
+    conversations_scanned = 0
+    generations_count = 0
+    total_input = 0
+    total_output = 0
+    total_cache_read = 0
+    all_ttfts: list[float] = []
+    all_tps: list[float] = []
+    per_model: dict[str, dict[str, Any]] = {}
+
+    for name in sorted(db_candidates.keys()):
+        db_path, db_mtime_ns, db_size, wal_mtime_ns, wal_size, effective_mtime = db_candidates[name]
+        if cutoff_ts is not None and effective_mtime < cutoff_ts:
+            continue
+
+        fingerprint = [db_mtime_ns, db_size, wal_mtime_ns, wal_size]
+        cached_entry = cached_files.get(name)
+        if (
+            isinstance(cached_entry, dict)
+            and cached_entry.get("key") == fingerprint
+            and isinstance(cached_entry.get("records"), list)
+        ):
+            records = cached_entry["records"]
+        else:
+            if db_size < 16 or not _has_sqlite_magic(db_path):
+                continue
+            try:
+                records = _scan_conversation_db(db_path, wal_size=wal_size, fallback_ts=effective_mtime)
+            except Exception:
+                # Never poison incremental cache on transient DB scan errors (BUG-06)
+                continue
             else:
-                try:
-                    records = _scan_conversation_db(db_path, wal_size=wal_size, fallback_ts=effective_mtime)
-                except Exception:
-                    records = []
                 cached_files[name] = {"key": fingerprint, "records": records}
                 cache_dirty = True
 
-            db_in_window = False
-            for rec in records:
-                if not isinstance(rec, list) or len(rec) < 7:
-                    continue
-                rec_ts, model, inp, out, cache_read, ttft_ms, tok_per_sec = rec[:7]
-                if cutoff_ts is not None and float(rec_ts) < cutoff_ts:
-                    continue
-                db_in_window = True
-                generations_count += 1
-                inp_i = int(inp)
-                out_i = int(out)
-                cache_i = int(cache_read)
-                total_input += inp_i
-                total_output += out_i
-                total_cache_read += cache_i
+        db_in_window = False
+        for rec in records:
+            if not isinstance(rec, list) or len(rec) < 7:
+                continue
+            rec_ts, model, inp, out, cache_read, ttft_ms, tok_per_sec = rec[:7]
+            if cutoff_ts is not None and float(rec_ts) < cutoff_ts:
+                continue
+            db_in_window = True
+            generations_count += 1
+            inp_i = int(inp)
+            out_i = int(out)
+            cache_i = int(cache_read)
+            total_input += inp_i
+            total_output += out_i
+            total_cache_read += cache_i
 
-                m_key = str(model or "unknown")
-                m_agg = per_model.get(m_key)
-                if m_agg is None:
-                    m_agg = {
-                        "model": m_key,
-                        "generations": 0,
-                        "input_tokens": 0,
-                        "output_tokens": 0,
-                        "cache_read_tokens": 0,
-                        "ttfts": [],
-                        "tps": [],
-                    }
-                    per_model[m_key] = m_agg
-                m_agg["generations"] += 1
-                m_agg["input_tokens"] += inp_i
-                m_agg["output_tokens"] += out_i
-                m_agg["cache_read_tokens"] += cache_i
-                if isinstance(ttft_ms, (int, float)) and math.isfinite(ttft_ms) and ttft_ms > 0:
-                    all_ttfts.append(float(ttft_ms))
-                    m_agg["ttfts"].append(float(ttft_ms))
-                if isinstance(tok_per_sec, (int, float)) and math.isfinite(tok_per_sec) and tok_per_sec > 0:
-                    all_tps.append(float(tok_per_sec))
-                    m_agg["tps"].append(float(tok_per_sec))
+            m_key = str(model or "unknown")
+            m_agg = per_model.get(m_key)
+            if m_agg is None:
+                m_agg = {
+                    "model": m_key,
+                    "generations": 0,
+                    "input_tokens": 0,
+                    "output_tokens": 0,
+                    "cache_read_tokens": 0,
+                    "ttfts": [],
+                    "tps": [],
+                    "ttft_log_hist": {},
+                    "tps_log_hist": {},
+                }
+                per_model[m_key] = m_agg
+            m_agg["generations"] += 1
+            m_agg["input_tokens"] += inp_i
+            m_agg["output_tokens"] += out_i
+            m_agg["cache_read_tokens"] += cache_i
+            if isinstance(ttft_ms, (int, float)) and math.isfinite(ttft_ms) and ttft_ms > 0:
+                val_t = float(ttft_ms)
+                all_ttfts.append(val_t)
+                m_agg["ttfts"].append(val_t)
+                if include_hist:
+                    _log_hist_add(m_agg["ttft_log_hist"], val_t)
+            if isinstance(tok_per_sec, (int, float)) and math.isfinite(tok_per_sec) and tok_per_sec > 0:
+                val_s = float(tok_per_sec)
+                all_tps.append(val_s)
+                m_agg["tps"].append(val_s)
+                if include_hist:
+                    _log_hist_add(m_agg["tps_log_hist"], val_s)
 
-            if db_in_window:
-                conversations_scanned += 1
+        if db_in_window:
+            conversations_scanned += 1
 
     # Prune deleted conversation DBs from cache
     stale_keys = [k for k in cached_files if k not in existing_names]
@@ -4634,7 +5187,7 @@ def collect_local_stats(
 
     models_out: list[dict[str, Any]] = []
     for m_agg in per_model.values():
-        models_out.append({
+        m_row: dict[str, Any] = {
             "model": m_agg["model"],
             "generations": m_agg["generations"],
             "input_tokens": m_agg["input_tokens"],
@@ -4642,7 +5195,11 @@ def collect_local_stats(
             "cache_read_tokens": m_agg["cache_read_tokens"],
             "median_ttft_ms": round(statistics.median(m_agg["ttfts"]), 1) if m_agg["ttfts"] else None,
             "median_tok_per_sec": round(statistics.median(m_agg["tps"]), 1) if m_agg["tps"] else None,
-        })
+        }
+        if include_hist:
+            m_row["ttft_log_hist"] = m_agg["ttft_log_hist"]
+            m_row["tps_log_hist"] = m_agg["tps_log_hist"]
+        models_out.append(m_row)
     models_out.sort(
         key=lambda row: (
             -int(row["generations"]),
@@ -4653,6 +5210,8 @@ def collect_local_stats(
 
     return {
         "version": __version__,
+        "scope": "local",
+        "machine_id": local_machine_id(),
         "days": days_str,
         "generated_at": ref_now.isoformat(),
         "conversations_scanned": conversations_scanned,
@@ -4663,6 +5222,489 @@ def collect_local_stats(
         "cache_hit_rate": cache_hit_rate,
         "median_ttft_ms": median_ttft_ms,
         "median_tok_per_sec": median_tok_per_sec,
+        "models": models_out,
+    }
+
+
+def _resolve_ssh_endpoint(host: str, cfg: dict[str, Any]) -> tuple[str, str, str] | None:
+    """Resolve effective SSH (hostname, port, user) locally via `ssh -G` without network I/O."""
+    try:
+        target = ssh_target_for(validate_host_token(host, cfg=cfg), cfg=cfg)
+        proc = subprocess.run(
+            ["ssh", "-G", target],
+            text=True,
+            capture_output=True,
+            timeout=3,
+        )
+        if proc.returncode != 0 or not proc.stdout:
+            return None
+        hostname = ""
+        port = "22"
+        user = ""
+        for line in proc.stdout.splitlines():
+            parts = line.strip().split(None, 1)
+            if len(parts) != 2:
+                continue
+            key, val = parts[0].lower(), parts[1].strip()
+            if key == "hostname":
+                hostname = val.lower()
+            elif key == "port":
+                port = val
+            elif key == "user":
+                user = val
+        if hostname:
+            return (hostname, port, user)
+    except Exception:
+        pass
+    return None
+
+
+def _is_needs_script_sync_error(stdout: str, stderr: str) -> bool:
+    combined = f"{stderr}\n{stdout}".lower()
+    if "invalid choice: 'stats'" in combined or 'invalid choice: "stats"' in combined:
+        return True
+    if "unrecognized arguments: --include-hist" in combined:
+        return True
+    if "agy-acct" in combined and (
+        "no such file or directory" in combined or "not found" in combined
+    ):
+        return True
+    return False
+
+
+def _group_remote_hosts_for_stats(
+    remote_hosts: list[str],
+    *,
+    cached_mids: dict[str, str],
+    cfg: dict[str, Any],
+) -> list[list[str]]:
+    """Group remote host aliases that share a cached machine_id or identical ssh -G endpoint."""
+    if not remote_hosts:
+        return []
+    parent: dict[str, str] = {h: h for h in remote_hosts}
+
+    def find(x: str) -> str:
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    def union(a: str, b: str) -> None:
+        ra, rb = find(a), find(b)
+        if ra != rb:
+            parent[rb] = ra
+
+    by_mid: dict[str, str] = {}
+    by_ep: dict[tuple[str, str, str], str] = {}
+    for h in remote_hosts:
+        mid = str(cached_mids.get(h) or "").strip()
+        if mid:
+            if mid in by_mid:
+                union(by_mid[mid], h)
+            else:
+                by_mid[mid] = h
+        ep = _resolve_ssh_endpoint(h, cfg)
+        if ep is not None:
+            if ep in by_ep:
+                union(by_ep[ep], h)
+            else:
+                by_ep[ep] = h
+
+    grouped: dict[str, list[str]] = {}
+    order: list[str] = []
+    for h in remote_hosts:
+        root = find(h)
+        if root not in grouped:
+            grouped[root] = []
+            order.append(root)
+        grouped[root].append(h)
+    return [grouped[r] for r in order]
+
+
+def collect_all_hosts_stats(
+    days: str = "7",
+    *,
+    cli_hosts: str | None = None,
+    now: dt.datetime | None = None,
+    timeout: int = 15,
+    include_hist: bool = False,
+) -> dict[str, Any]:
+    """Collect and aggregate offline conversation stats across local + configured remote hosts.
+
+    Features:
+      - Groups redundant aliases (LAN/Tailnet/public IP) by cached machine_id or ssh -G endpoint.
+      - Queries primary alias per group in parallel, skipping backups on success and failing over
+        automatically to backup aliases if primary fails.
+      - Strictly deduplicates final hosts by machine_id so no machine is ever double-counted.
+      - Reconstructs global & per-model medians from 2% log-binned sparse histograms.
+      - Gracefully degrades per host: ok | cached | offline | needs_script_sync.
+    """
+    days_str = str(days).strip().lower()
+    if days_str not in ("7", "30", "all"):
+        raise ValueError(f"Unsupported --days value: {days!r} (expected 7, 30, or all)")
+
+    ref_now = now or dt.datetime.now(dt.timezone.utc)
+    now_iso = ref_now.isoformat()
+    me = self_host()
+    cfg = load_config()
+    target_hosts = load_hosts(cli_hosts)
+
+    remote_cache = _load_remote_stats_cache()
+    cached_mids: dict[str, str] = {
+        str(k): str(v)
+        for k, v in (remote_cache.get("host_machine_ids") or {}).items()
+        if isinstance(k, str) and isinstance(v, str) and v.strip()
+    }
+    reports_by_day: dict[str, dict[str, Any]] = {
+        str(k): dict(v)
+        for k, v in (remote_cache.get("reports") or {}).items()
+        if isinstance(v, dict)
+    }
+    cached_day_reports: dict[str, Any] = dict(reports_by_day.get(days_str) or {})
+
+    remote_hosts = [h for h in target_hosts if h != me]
+    groups = _group_remote_hosts_for_stats(remote_hosts, cached_mids=cached_mids, cfg=cfg)
+    remote_cmd = f"~/.local/bin/agy-acct stats --days {days_str} --json --include-hist"
+
+    def _find_cached_for_group(group: list[str], group_mid: str | None) -> dict[str, Any] | None:
+        for alias in group:
+            item = cached_day_reports.get(alias)
+            if isinstance(item, dict) and isinstance(item.get("report"), dict):
+                return item
+        if group_mid:
+            for item in cached_day_reports.values():
+                if (
+                    isinstance(item, dict)
+                    and str(item.get("machine_id") or "").strip() == group_mid
+                    and isinstance(item.get("report"), dict)
+                ):
+                    return item
+        return None
+
+    def _query_group(group: list[str]) -> dict[str, Any]:
+        group_mid: str | None = None
+        for alias in group:
+            m = cached_mids.get(alias)
+            if m:
+                group_mid = m
+                break
+
+        last_err: str | None = None
+        for alias in group:
+            try:
+                proc = ssh_run(alias, remote_cmd, timeout=timeout)
+            except Exception as exc:
+                last_err = _first_non_empty_line(str(exc)) or f"ssh error ({alias})"
+                continue
+
+            out_txt = (proc.stdout or "").strip()
+            err_txt = (proc.stderr or "").strip()
+            if proc.returncode == 0 and out_txt.startswith("{"):
+                try:
+                    parsed = json.loads(out_txt)
+                except Exception as exc:
+                    last_err = f"invalid JSON from {alias}: {exc}"
+                    continue
+                if isinstance(parsed, dict) and ("generations_count" in parsed or "models" in parsed):
+                    mid = str(parsed.get("machine_id") or "").strip() or group_mid
+                    deduped = [x for x in group if x != alias]
+                    return {
+                        "host": alias,
+                        "group_aliases": list(group),
+                        "machine_id": mid,
+                        "status": "ok",
+                        "deduped_aliases": deduped,
+                        "report": parsed,
+                        "fetched_at": now_iso,
+                        "error": None,
+                        "is_local": False,
+                    }
+
+            if _is_needs_script_sync_error(out_txt, err_txt):
+                return {
+                    "host": alias,
+                    "group_aliases": list(group),
+                    "machine_id": group_mid,
+                    "status": "needs_script_sync",
+                    "deduped_aliases": [x for x in group if x != alias],
+                    "report": None,
+                    "fetched_at": None,
+                    "error": _first_non_empty_line(err_txt or out_txt)
+                    or "Remote agy-acct needs update; run 'agy-acct sync --with-script'.",
+                    "is_local": False,
+                }
+
+            last_err = _first_non_empty_line(err_txt or out_txt) or f"ssh exit {proc.returncode}"
+
+        # All aliases in group failed -> graceful degradation to cache or offline
+        cached_item = _find_cached_for_group(group, group_mid)
+        if cached_item is not None:
+            return {
+                "host": group[0],
+                "group_aliases": list(group),
+                "machine_id": str(cached_item.get("machine_id") or "").strip() or group_mid,
+                "status": "cached",
+                "deduped_aliases": list(group[1:]),
+                "report": cached_item["report"],
+                "fetched_at": cached_item.get("fetched_at"),
+                "error": last_err,
+                "is_local": False,
+            }
+
+        return {
+            "host": group[0],
+            "group_aliases": list(group),
+            "machine_id": group_mid,
+            "status": "offline",
+            "deduped_aliases": list(group[1:]),
+            "report": None,
+            "fetched_at": None,
+            "error": last_err or "unreachable",
+            "is_local": False,
+        }
+
+    raw_entries: list[dict[str, Any]] = []
+    local_entry: dict[str, Any] | None = None
+    group_results: dict[int, dict[str, Any]] = {}
+
+    if groups:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, len(groups))) as pool:
+            futs = {pool.submit(_query_group, grp): idx for idx, grp in enumerate(groups)}
+            if me in target_hosts:
+                lrep = collect_local_stats(days=days_str, now=ref_now, include_hist=True)
+                local_entry = {
+                    "host": me,
+                    "group_aliases": [me],
+                    "machine_id": str(lrep.get("machine_id") or "").strip() or local_machine_id(),
+                    "status": "ok",
+                    "deduped_aliases": [],
+                    "report": lrep,
+                    "fetched_at": now_iso,
+                    "error": None,
+                    "is_local": True,
+                }
+            for fut, idx in futs.items():
+                group_results[idx] = fut.result()
+    elif me in target_hosts:
+        lrep = collect_local_stats(days=days_str, now=ref_now, include_hist=True)
+        local_entry = {
+            "host": me,
+            "group_aliases": [me],
+            "machine_id": str(lrep.get("machine_id") or "").strip() or local_machine_id(),
+            "status": "ok",
+            "deduped_aliases": [],
+            "report": lrep,
+            "fetched_at": now_iso,
+            "error": None,
+            "is_local": True,
+        }
+
+    # Order entries with local first (if included), followed by remote groups in configured order
+    if local_entry is not None:
+        raw_entries.append(local_entry)
+    for idx in range(len(groups)):
+        raw_entries.append(group_results[idx])
+
+    # Strict deduplication by machine_id so no physical machine is ever double-counted
+    kept_entries: list[dict[str, Any]] = []
+    kept_by_mid: dict[str, dict[str, Any]] = {}
+
+    def _merge_dedup_aliases(dst: dict[str, Any], extra_aliases: list[str]) -> None:
+        seen = {dst["host"], *dst["deduped_aliases"]}
+        for al in extra_aliases:
+            if al and al not in seen:
+                dst["deduped_aliases"].append(al)
+                seen.add(al)
+
+    for entry in raw_entries:
+        mid = str(entry.get("machine_id") or "").strip()
+        if mid and mid in kept_by_mid:
+            kept = kept_by_mid[mid]
+            # Upgrade cached/offline placeholder if a later alias returned live ok stats
+            if kept["status"] != "ok" and entry["status"] == "ok" and not kept["is_local"]:
+                old_aliases = [kept["host"], *kept["deduped_aliases"]]
+                kept["host"] = entry["host"]
+                kept["status"] = "ok"
+                kept["report"] = entry["report"]
+                kept["fetched_at"] = entry["fetched_at"]
+                kept["error"] = None
+                kept["deduped_aliases"] = []
+                _merge_dedup_aliases(kept, entry["deduped_aliases"] + old_aliases)
+            else:
+                _merge_dedup_aliases(kept, [entry["host"], *entry["deduped_aliases"]])
+        else:
+            kept_entries.append(entry)
+            if mid:
+                kept_by_mid[mid] = entry
+
+    # Persist updated machine_id mappings and live remote reports in remote_stats.json
+    cache_dirty = False
+    for entry in kept_entries:
+        mid = str(entry.get("machine_id") or "").strip()
+        if entry["is_local"]:
+            continue
+        if mid:
+            for al in [entry["host"], *entry["deduped_aliases"]]:
+                if cached_mids.get(al) != mid:
+                    cached_mids[al] = mid
+                    cache_dirty = True
+        if entry["status"] == "ok" and isinstance(entry.get("report"), dict):
+            cached_day_reports[entry["host"]] = {
+                "fetched_at": entry["fetched_at"],
+                "machine_id": mid or None,
+                "report": entry["report"],
+            }
+            cache_dirty = True
+
+    if cache_dirty:
+        reports_by_day[days_str] = cached_day_reports
+        try:
+            _save_remote_stats_cache({
+                "version": 1,
+                "host_machine_ids": cached_mids,
+                "reports": reports_by_day,
+            })
+        except Exception:
+            pass
+
+    # Aggregate totals, per-model breakdown, and 2% log-histogram medians across unique hosts
+    total_convs = 0
+    total_gens = 0
+    total_input = 0
+    total_output = 0
+    total_cache_read = 0
+    global_ttft_hist: dict[str, int] = {}
+    global_tps_hist: dict[str, int] = {}
+    usable_host_reports: list[dict[str, Any]] = []
+    per_model: dict[str, dict[str, Any]] = {}
+    hosts_out: list[dict[str, Any]] = []
+
+    for entry in kept_entries:
+        rep = entry.get("report") if entry["status"] in ("ok", "cached") and isinstance(entry.get("report"), dict) else None
+        h_convs = int(rep.get("conversations_scanned") or 0) if rep else 0
+        h_gens = int(rep.get("generations_count") or 0) if rep else 0
+        h_inp = int(rep.get("total_input_tokens") or 0) if rep else 0
+        h_out = int(rep.get("total_output_tokens") or 0) if rep else 0
+        h_cache = int(rep.get("total_cache_read_tokens") or 0) if rep else 0
+
+        hosts_out.append({
+            "host": entry["host"],
+            "machine_id": entry["machine_id"] or None,
+            "status": entry["status"],
+            "deduped_aliases": list(entry["deduped_aliases"]),
+            "conversations_scanned": h_convs,
+            "generations_count": h_gens,
+            "total_tokens": h_inp + h_out + h_cache,
+            "total_input_tokens": h_inp,
+            "total_output_tokens": h_out,
+            "total_cache_read_tokens": h_cache,
+            "fetched_at": entry["fetched_at"],
+            "error": entry["error"],
+        })
+
+        if rep is None:
+            continue
+
+        usable_host_reports.append(rep)
+        total_convs += h_convs
+        total_gens += h_gens
+        total_input += h_inp
+        total_output += h_out
+        total_cache_read += h_cache
+
+        for mrow in rep.get("models") or []:
+            if not isinstance(mrow, dict):
+                continue
+            m_key = str(mrow.get("model") or "unknown")
+            m_agg = per_model.get(m_key)
+            if m_agg is None:
+                m_agg = {
+                    "model": m_key,
+                    "generations": 0,
+                    "input_tokens": 0,
+                    "output_tokens": 0,
+                    "cache_read_tokens": 0,
+                    "ttft_log_hist": {},
+                    "tps_log_hist": {},
+                    "host_count": 0,
+                    "single_ttft": None,
+                    "single_tps": None,
+                }
+                per_model[m_key] = m_agg
+            m_agg["generations"] += int(mrow.get("generations") or 0)
+            m_agg["input_tokens"] += int(mrow.get("input_tokens") or 0)
+            m_agg["output_tokens"] += int(mrow.get("output_tokens") or 0)
+            m_agg["cache_read_tokens"] += int(mrow.get("cache_read_tokens") or 0)
+            m_agg["host_count"] += 1
+            if m_agg["host_count"] == 1:
+                m_agg["single_ttft"] = mrow.get("median_ttft_ms")
+                m_agg["single_tps"] = mrow.get("median_tok_per_sec")
+            _merge_log_hists(m_agg["ttft_log_hist"], mrow.get("ttft_log_hist"))
+            _merge_log_hists(m_agg["tps_log_hist"], mrow.get("tps_log_hist"))
+            _merge_log_hists(global_ttft_hist, mrow.get("ttft_log_hist"))
+            _merge_log_hists(global_tps_hist, mrow.get("tps_log_hist"))
+
+    cache_denom = total_input + total_cache_read
+    cache_hit_rate = round(total_cache_read / cache_denom, 4) if cache_denom > 0 else None
+
+    usable_with_gens = [r for r in usable_host_reports if int(r.get("generations_count") or 0) > 0]
+    if len(usable_with_gens) == 1 and usable_with_gens[0].get("median_ttft_ms") is not None:
+        median_ttft_ms = usable_with_gens[0]["median_ttft_ms"]
+    else:
+        median_ttft_ms = _median_from_log_hist(global_ttft_hist)
+
+    if len(usable_with_gens) == 1 and usable_with_gens[0].get("median_tok_per_sec") is not None:
+        median_tok_per_sec = usable_with_gens[0]["median_tok_per_sec"]
+    else:
+        median_tok_per_sec = _median_from_log_hist(global_tps_hist)
+
+    models_out: list[dict[str, Any]] = []
+    for m_agg in per_model.values():
+        if m_agg["host_count"] == 1 and m_agg["single_ttft"] is not None:
+            m_ttft = m_agg["single_ttft"]
+        else:
+            m_ttft = _median_from_log_hist(m_agg["ttft_log_hist"])
+        if m_agg["host_count"] == 1 and m_agg["single_tps"] is not None:
+            m_tps = m_agg["single_tps"]
+        else:
+            m_tps = _median_from_log_hist(m_agg["tps_log_hist"])
+        m_out: dict[str, Any] = {
+            "model": m_agg["model"],
+            "generations": m_agg["generations"],
+            "input_tokens": m_agg["input_tokens"],
+            "output_tokens": m_agg["output_tokens"],
+            "cache_read_tokens": m_agg["cache_read_tokens"],
+            "median_ttft_ms": m_ttft,
+            "median_tok_per_sec": m_tps,
+        }
+        if include_hist:
+            m_out["ttft_log_hist"] = m_agg["ttft_log_hist"]
+            m_out["tps_log_hist"] = m_agg["tps_log_hist"]
+        models_out.append(m_out)
+
+    models_out.sort(
+        key=lambda row: (
+            -int(row["generations"]),
+            -(int(row["input_tokens"]) + int(row["output_tokens"]) + int(row["cache_read_tokens"])),
+            str(row["model"]).lower(),
+        )
+    )
+
+    return {
+        "version": __version__,
+        "scope": "all-hosts",
+        "machine_id": local_machine_id(),
+        "days": days_str,
+        "generated_at": now_iso,
+        "conversations_scanned": total_convs,
+        "generations_count": total_gens,
+        "total_input_tokens": total_input,
+        "total_output_tokens": total_output,
+        "total_cache_read_tokens": total_cache_read,
+        "cache_hit_rate": cache_hit_rate,
+        "median_ttft_ms": median_ttft_ms,
+        "median_tok_per_sec": median_tok_per_sec,
+        "hosts": hosts_out,
         "models": models_out,
     }
 
@@ -4678,13 +5720,26 @@ def _fmt_compact_int(val: int) -> str:
 
 
 def cmd_stats(args: argparse.Namespace) -> int:
-    report = collect_local_stats(days=str(getattr(args, "days", "7") or "7"))
+    days_val = str(getattr(args, "days", "7") or "7")
+    include_hist = bool(getattr(args, "include_hist", False))
+    all_hosts = bool(getattr(args, "all_hosts", False)) or bool(getattr(args, "hosts", None))
+    if all_hosts:
+        report = collect_all_hosts_stats(
+            days=days_val,
+            cli_hosts=getattr(args, "hosts", None),
+            timeout=int(getattr(args, "timeout", 15) or 15),
+            include_hist=include_hist,
+        )
+    else:
+        report = collect_local_stats(days=days_val, include_hist=include_hist)
+
     if getattr(args, "json", False):
         print(json.dumps(report, ensure_ascii=False, indent=2))
         return 0
 
     win_label = "all time" if report["days"] == "all" else f"last {report['days']}d"
-    print(f"Offline Local Stats ({win_label})")
+    title = "Offline All-Hosts Stats" if all_hosts else "Offline Local Stats"
+    print(f"{title} ({win_label})")
     print(f"  Conversations : {report['conversations_scanned']}")
     print(f"  Generations   : {report['generations_count']}")
     print(
@@ -4696,6 +5751,23 @@ def cmd_stats(args: argparse.Namespace) -> int:
     ttft_str = f"{report['median_ttft_ms']:.1f} ms" if report["median_ttft_ms"] is not None else "-"
     tps_str = f"{report['median_tok_per_sec']:.1f} tok/s" if report["median_tok_per_sec"] is not None else "-"
     print(f"  Performance   : cache_hit={chr_str}  median_ttft={ttft_str}  median_speed={tps_str}")
+    if all_hosts and report.get("hosts"):
+        print("\n  Hosts:")
+        print(f"  {'HOST':16s} {'STATUS':18s} {'CONVS':>6s} {'GENS':>6s} {'TOKENS':>10s}  NOTE")
+        for hrow in report["hosts"]:
+            notes: list[str] = []
+            if hrow.get("deduped_aliases"):
+                notes.append("deduped: " + ",".join(hrow["deduped_aliases"]))
+            if hrow["status"] == "needs_script_sync":
+                notes.append("run 'agy-acct sync --with-script'")
+            elif hrow.get("error"):
+                notes.append(str(hrow["error"])[:60])
+            tok_str = _fmt_compact_int(int(hrow["total_tokens"])) if hrow["status"] in ("ok", "cached") else "-"
+            print(
+                f"  {str(hrow['host'])[:16]:16s} {str(hrow['status'])[:18]:18s} "
+                f"{int(hrow['conversations_scanned']):6d} {int(hrow['generations_count']):6d} "
+                f"{tok_str:>10s}  {'; '.join(notes)}"
+            )
     if report["models"]:
         print("\n  Models:")
         print(f"  {'MODEL':34s} {'GENS':>6s} {'INPUT':>9s} {'OUTPUT':>9s} {'CACHE':>9s} {'TTFT':>10s} {'TOK/S':>8s}")
@@ -4874,8 +5946,12 @@ def build_parser() -> argparse.ArgumentParser:
     sp_cfg_imp.add_argument("--json", action="store_true", help="Output JSON")
     sp_cfg_imp.set_defaults(func=cmd_config_import)
 
-    sp_stats = sub.add_parser("stats", help="Show offline local usage and performance stats from conversation DBs")
+    sp_stats = sub.add_parser("stats", help="Show offline local or cross-host usage and performance stats from conversation DBs")
     sp_stats.add_argument("--days", choices=("7", "30", "all"), default="7", help="Time window: 7 (default), 30, or all")
+    sp_stats.add_argument("--all-hosts", action="store_true", help="Aggregate offline stats across local and configured SSH hosts (deduped by machine ID)")
+    sp_stats.add_argument("--hosts", help="Comma-separated host list for cross-host stats aggregation")
+    sp_stats.add_argument("--include-hist", action="store_true", help="Include 2%% log-binned sparse TTFT/speed histograms on each model row")
+    sp_stats.add_argument("--timeout", type=int, default=15, help="Per-host SSH timeout in seconds for --all-hosts (default: 15)")
     sp_stats.add_argument("--json", action="store_true", help="Output JSON")
     sp_stats.set_defaults(func=cmd_stats)
 

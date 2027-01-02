@@ -42,6 +42,7 @@ final class MenuBarController: NSObject {
     private let statusItem: NSStatusItem
     private let panel: GlassPanel
     private let state: AppState
+    private let form: PopoverFormModel
     private let filePoller: FileChangePoller
     private var globalMonitor: Any?
     private var localMonitor: Any?
@@ -51,6 +52,7 @@ final class MenuBarController: NSObject {
 
     init(state: AppState) {
         self.state = state
+        self.form = PopoverFormModel()
         self.statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         self.panel = GlassPanel(contentRect: NSRect(origin: .zero, size: panelSize))
         self.filePoller = FileChangePoller(intervalSeconds: 2.0) { [weak state] changed in
@@ -72,7 +74,7 @@ final class MenuBarController: NSObject {
 
         let rootView = PopoverRootView(
             state: state,
-            form: PopoverFormModel(),
+            form: form,
             launchAtLogin: LaunchAtLoginController(),
             onClose: { [weak self] in self?.closePanel() },
             onQuit: { NSApp.terminate(nil) },
@@ -108,6 +110,11 @@ final class MenuBarController: NSObject {
         }
         Task {
             await state.refreshQuota(force: false)
+        }
+        if form.selectedTab == .stats {
+            Task {
+                await state.loadLocalStats(force: true)
+            }
         }
         Task {
             await state.checkForUpdates(manual: false)

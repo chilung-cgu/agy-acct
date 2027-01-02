@@ -173,6 +173,7 @@ public struct L10n: Sendable {
     public var badgePaused: String { zh ? "已暫停" : "PAUSED" }
     public var badgeReady: String { zh ? "就緒" : "Ready" }
     public var badgeCachedSmall: String { zh ? "快取" : "cached" }
+    public var noFiveHourWindow: String { zh ? "無 5h 區間" : "No 5h window" }
     public var quotaDash: String { zh ? "額度：–" : "Quota: –" }
     public func reloginNeeded(_ alias: String) -> String {
         zh ? "需要重新登入：請執行 agy-acct add \(alias)" : "Re-login needed: run agy-acct add \(alias)"
@@ -195,6 +196,9 @@ public struct L10n: Sendable {
         }
         parts.append("Pro: \(summary.proCount)")
         parts.append("Free: \(summary.freeCount)")
+        if summary.unknownCount > 0 {
+            parts.append(zh ? "未知: \(summary.unknownCount)" : "Unknown: \(summary.unknownCount)")
+        }
         parts.append(zh ? "就緒: \(summary.readyCount)" : "Ready: \(summary.readyCount)")
         if let avg = summary.avgWeeklyPercent {
             parts.append(zh ? "週均 \(avg)%" : "Avg W \(avg)%")
@@ -227,22 +231,51 @@ public struct L10n: Sendable {
         case .all: return zh ? "全部" : "All"
         }
     }
-    public var statsScanning: String { zh ? "正在掃描本機對話紀錄…" : "Scanning local conversation DBs..." }
-    public var statsEmptyTitle: String { zh ? "尚無本機統計資料" : "No Local Usage Data" }
+    public func statsScopeLabel(_ scope: StatsScope) -> String {
+        switch scope {
+        case .local: return zh ? "本機" : "Local"
+        case .allHosts: return zh ? "全部主機" : "All Hosts"
+        }
+    }
+    public var statsScanning: String { zh ? "正在掃描對話紀錄…" : "Scanning conversation DBs..." }
+    public var statsEmptyTitle: String { zh ? "尚無統計資料" : "No Usage Data" }
     public var statsEmptyDesc: String {
-        zh ? "此範圍內在 ~/.gemini/antigravity/conversations/*.db 找不到生成紀錄。" : "No generations found in ~/.gemini/antigravity/conversations/*.db for this window."
+        zh ? "此範圍內在對話資料庫找不到生成紀錄。" : "No generations found in conversation DBs for this window."
     }
     public var statsTotalTokens: String { zh ? "總 Token" : "Total Tokens" }
     public var statsCacheHit: String { zh ? "快取命中率" : "Cache Hit" }
     public var statsMedianTtft: String { zh ? "TTFT 中位數" : "Median TTFT" }
     public var statsMedianSpeed: String { zh ? "速度中位數" : "Median Speed" }
+    public var statsByHost: String { zh ? "各主機明細" : "Per-Host Breakdown" }
     public var statsByModel: String { zh ? "各模型明細" : "By Model" }
     public var statsRetry: String { zh ? "重試" : "Retry" }
+    public func statsHostStatusBadge(_ status: String) -> String {
+        switch status {
+        case "ok": return "OK"
+        case "cached": return zh ? "快取" : "Cached"
+        case "offline": return zh ? "離線" : "Offline"
+        case "needs_script_sync": return zh ? "需同步" : "Needs Sync"
+        default: return status
+        }
+    }
+    public var statsNeedsSyncHint: String {
+        zh ? "請執行「同步腳本與帳號」以啟用舊版遠端主機的離線統計。" : "Run \"Sync Script & Accounts\" to enable offline stats on older remote hosts."
+    }
     public func statsMetaLine(conversations: Int, generations: Int) -> String {
         zh ? "已掃描 \(conversations) 段對話 · \(generations) 次生成" : "\(conversations) conversations · \(generations) generations"
     }
     public var statsFooterNote: String {
-        zh ? "純本機離線統計（唯讀 ~/.gemini/antigravity/conversations/*.db），不呼叫外部 API，不含計費估算。" : "Offline local stats from ~/.gemini/antigravity/conversations/*.db — zero external API calls, zero pricing."
+        statsFooterNote(allHosts: false)
+    }
+    public func statsFooterNote(allHosts: Bool) -> String {
+        if allHosts {
+            return zh
+                ? "跨主機離線統計（透過 SSH 彙整各主機對話紀錄，依 machine ID 自動去重），不呼叫外部 API，不含計費估算。"
+                : "Offline cross-host stats aggregated over SSH (deduped by machine ID) — zero external API calls, zero pricing."
+        }
+        return zh
+            ? "純本機離線統計（唯讀 ~/.gemini/antigravity 與 antigravity-cli 對話紀錄），不呼叫外部 API，不含計費估算。"
+            : "Offline local stats from ~/.gemini/antigravity & antigravity-cli conversation DBs — zero external API calls, zero pricing."
     }
 
     // MARK: - Settings Tab

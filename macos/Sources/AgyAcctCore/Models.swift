@@ -120,6 +120,29 @@ public struct AccountItem: Sendable, Codable, Equatable, Identifiable {
         tierLabel = try c.decodeIfPresent(String.self, forKey: .tierLabel) ?? ""
         tierSource = try c.decodeIfPresent(String.self, forKey: .tierSource) ?? "none"
     }
+
+    public func reconcilingMetadata(
+        tier: AccountTier,
+        tierLabel: String,
+        tierSource: String,
+        note: String,
+        disabled: Bool
+    ) -> AccountItem {
+        AccountItem(
+            alias: alias,
+            email: email,
+            updatedAt: updatedAt,
+            updatedDisplay: updatedDisplay,
+            rtHash: rtHash,
+            active: active,
+            activeExact: activeExact,
+            note: note,
+            disabled: disabled,
+            tier: tier,
+            tierLabel: tierLabel,
+            tierSource: tierSource
+        )
+    }
 }
 
 // MARK: - Host Status & Switch Results
@@ -1090,6 +1113,107 @@ public enum StatsWindow: String, CaseIterable, Identifiable, Sendable {
     public var cliValue: String { rawValue }
 }
 
+public enum StatsScope: String, CaseIterable, Identifiable, Sendable {
+    case local = "local"
+    case allHosts = "all-hosts"
+
+    public static let defaultsKey = "statsScope"
+
+    public var id: String { rawValue }
+    public var cliValue: String { rawValue }
+
+    public static func load(from store: PreferencesStore) -> StatsScope {
+        guard let raw = store.string(forKey: defaultsKey),
+              let scope = StatsScope(rawValue: raw)
+        else {
+            return .allHosts
+        }
+        return scope
+    }
+
+    public func save(to store: PreferencesStore) {
+        store.set(rawValue, forKey: Self.defaultsKey)
+    }
+}
+
+public struct HostStatsSummary: Sendable, Codable, Equatable, Identifiable {
+    public var id: String { host }
+    public let host: String
+    public let machineId: String?
+    public let status: String
+    public let dedupedAliases: [String]
+    public let conversationsScanned: Int
+    public let generationsCount: Int
+    public let totalTokens: Int
+    public let totalInputTokens: Int
+    public let totalOutputTokens: Int
+    public let totalCacheReadTokens: Int
+    public let fetchedAt: String?
+    public let error: String?
+
+    public init(
+        host: String,
+        machineId: String? = nil,
+        status: String = "ok",
+        dedupedAliases: [String] = [],
+        conversationsScanned: Int = 0,
+        generationsCount: Int = 0,
+        totalTokens: Int = 0,
+        totalInputTokens: Int = 0,
+        totalOutputTokens: Int = 0,
+        totalCacheReadTokens: Int = 0,
+        fetchedAt: String? = nil,
+        error: String? = nil
+    ) {
+        self.host = host
+        self.machineId = machineId
+        self.status = status
+        self.dedupedAliases = dedupedAliases
+        self.conversationsScanned = conversationsScanned
+        self.generationsCount = generationsCount
+        self.totalTokens = totalTokens
+        self.totalInputTokens = totalInputTokens
+        self.totalOutputTokens = totalOutputTokens
+        self.totalCacheReadTokens = totalCacheReadTokens
+        self.fetchedAt = fetchedAt
+        self.error = error
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case host
+        case machineId = "machine_id"
+        case status
+        case dedupedAliases = "deduped_aliases"
+        case conversationsScanned = "conversations_scanned"
+        case generationsCount = "generations_count"
+        case totalTokens = "total_tokens"
+        case totalInputTokens = "total_input_tokens"
+        case totalOutputTokens = "total_output_tokens"
+        case totalCacheReadTokens = "total_cache_read_tokens"
+        case fetchedAt = "fetched_at"
+        case error
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        host = try c.decodeIfPresent(String.self, forKey: .host) ?? "unknown"
+        machineId = try c.decodeIfPresent(String.self, forKey: .machineId)
+        status = try c.decodeIfPresent(String.self, forKey: .status) ?? "offline"
+        dedupedAliases = try c.decodeIfPresent([String].self, forKey: .dedupedAliases) ?? []
+        conversationsScanned = try c.decodeIfPresent(Int.self, forKey: .conversationsScanned) ?? 0
+        generationsCount = try c.decodeIfPresent(Int.self, forKey: .generationsCount) ?? 0
+        let inp = try c.decodeIfPresent(Int.self, forKey: .totalInputTokens) ?? 0
+        let out = try c.decodeIfPresent(Int.self, forKey: .totalOutputTokens) ?? 0
+        let cache = try c.decodeIfPresent(Int.self, forKey: .totalCacheReadTokens) ?? 0
+        totalInputTokens = inp
+        totalOutputTokens = out
+        totalCacheReadTokens = cache
+        totalTokens = try c.decodeIfPresent(Int.self, forKey: .totalTokens) ?? (inp + out + cache)
+        fetchedAt = try c.decodeIfPresent(String.self, forKey: .fetchedAt)
+        error = try c.decodeIfPresent(String.self, forKey: .error)
+    }
+}
+
 public struct ModelStatsRow: Sendable, Codable, Equatable, Identifiable {
     public var id: String { model }
     public let model: String
@@ -1146,6 +1270,8 @@ public struct ModelStatsRow: Sendable, Codable, Equatable, Identifiable {
 
 public struct LocalStatsReport: Sendable, Codable, Equatable {
     public let version: String
+    public let scope: String
+    public let machineId: String?
     public let days: String
     public let generatedAt: String
     public let conversationsScanned: Int
@@ -1156,10 +1282,13 @@ public struct LocalStatsReport: Sendable, Codable, Equatable {
     public let cacheHitRate: Double?
     public let medianTtftMs: Double?
     public let medianTokPerSec: Double?
+    public let hosts: [HostStatsSummary]
     public let models: [ModelStatsRow]
 
     public init(
         version: String = "",
+        scope: String = "local",
+        machineId: String? = nil,
         days: String = "7",
         generatedAt: String = "",
         conversationsScanned: Int = 0,
@@ -1170,9 +1299,12 @@ public struct LocalStatsReport: Sendable, Codable, Equatable {
         cacheHitRate: Double? = nil,
         medianTtftMs: Double? = nil,
         medianTokPerSec: Double? = nil,
+        hosts: [HostStatsSummary] = [],
         models: [ModelStatsRow] = []
     ) {
         self.version = version
+        self.scope = scope
+        self.machineId = machineId
         self.days = days
         self.generatedAt = generatedAt
         self.conversationsScanned = conversationsScanned
@@ -1183,11 +1315,14 @@ public struct LocalStatsReport: Sendable, Codable, Equatable {
         self.cacheHitRate = cacheHitRate
         self.medianTtftMs = medianTtftMs
         self.medianTokPerSec = medianTokPerSec
+        self.hosts = hosts
         self.models = models
     }
 
     enum CodingKeys: String, CodingKey {
         case version
+        case scope
+        case machineId = "machine_id"
         case days
         case generatedAt = "generated_at"
         case conversationsScanned = "conversations_scanned"
@@ -1198,12 +1333,15 @@ public struct LocalStatsReport: Sendable, Codable, Equatable {
         case cacheHitRate = "cache_hit_rate"
         case medianTtftMs = "median_ttft_ms"
         case medianTokPerSec = "median_tok_per_sec"
+        case hosts
         case models
     }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         version = try c.decodeIfPresent(String.self, forKey: .version) ?? ""
+        scope = try c.decodeIfPresent(String.self, forKey: .scope) ?? "local"
+        machineId = try c.decodeIfPresent(String.self, forKey: .machineId)
         if let strDays = try? c.decodeIfPresent(String.self, forKey: .days) {
             days = strDays
         } else if let intDays = try? c.decodeIfPresent(Int.self, forKey: .days) {
@@ -1220,6 +1358,7 @@ public struct LocalStatsReport: Sendable, Codable, Equatable {
         cacheHitRate = try c.decodeIfPresent(Double.self, forKey: .cacheHitRate)
         medianTtftMs = try c.decodeIfPresent(Double.self, forKey: .medianTtftMs)
         medianTokPerSec = try c.decodeIfPresent(Double.self, forKey: .medianTokPerSec)
+        hosts = try c.decodeIfPresent([HostStatsSummary].self, forKey: .hosts) ?? []
         models = try c.decodeIfPresent([ModelStatsRow].self, forKey: .models) ?? []
     }
 
@@ -1243,6 +1382,7 @@ public struct AccountGroupSummary: Sendable, Equatable {
     public let ultraCount: Int
     public let proCount: Int
     public let freeCount: Int
+    public let unknownCount: Int
     public let readyCount: Int
     public let pausedCount: Int
     public let avgWeeklyPercent: Int?
@@ -1251,6 +1391,7 @@ public struct AccountGroupSummary: Sendable, Equatable {
         ultraCount: Int,
         proCount: Int,
         freeCount: Int,
+        unknownCount: Int = 0,
         readyCount: Int,
         pausedCount: Int,
         avgWeeklyPercent: Int?
@@ -1258,6 +1399,7 @@ public struct AccountGroupSummary: Sendable, Equatable {
         self.ultraCount = ultraCount
         self.proCount = proCount
         self.freeCount = freeCount
+        self.unknownCount = unknownCount
         self.readyCount = readyCount
         self.pausedCount = pausedCount
         self.avgWeeklyPercent = avgWeeklyPercent
@@ -1271,6 +1413,7 @@ public func computeAccountGroupSummary(
     var ultra = 0
     var pro = 0
     var free = 0
+    var unknown = 0
     var ready = 0
     var paused = 0
     var weeklyFractions: [Double] = []
@@ -1284,7 +1427,8 @@ public func computeAccountGroupSummary(
         switch tier {
         case .ultra: ultra += 1
         case .pro: pro += 1
-        case .free, .unknown: free += 1
+        case .free: free += 1
+        case .unknown: unknown += 1
         }
         if !acct.disabled, let q, q.hasUsableQuota {
             if q.isGeminiReady {
@@ -1308,6 +1452,7 @@ public func computeAccountGroupSummary(
         ultraCount: ultra,
         proCount: pro,
         freeCount: free,
+        unknownCount: unknown,
         readyCount: ready,
         pausedCount: paused,
         avgWeeklyPercent: avgWeekly

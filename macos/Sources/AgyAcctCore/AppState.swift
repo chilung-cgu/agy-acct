@@ -28,6 +28,13 @@ public final class AppState {
     public var latestRelease: ReleaseInfo? = nil
 
     public var statsWindow: StatsWindow = .sevenDays
+    public var statsScope: StatsScope {
+        didSet {
+            if oldValue != statsScope {
+                statsScope.save(to: preferences)
+            }
+        }
+    }
     public var statsReport: LocalStatsReport? = nil
     public var statsLoading: Bool = false
     public var statsError: String? = nil
@@ -86,6 +93,11 @@ public final class AppState {
 
     private let runner: CLIRunner?
     private let preferences: PreferencesStore
+    private var refreshGeneration: UInt64 = 0
+    private var inFlightRefreshes: Int = 0
+    private var accountsVersion: UInt64 = 0
+    private var metaMutationVersion: UInt64 = 0
+    private var statsRequestID: UInt64 = 0
 
     public init(
         cliPath: String? = CLIRunner.discoverCLIPath(),
@@ -106,6 +118,7 @@ public final class AppState {
         self.privacyMode = preferences.bool(forKey: Self.privacyModeDefaultsKey)
         self.language = AppLanguage.load(from: preferences)
         self.quotaWindowFocus = QuotaWindowFocus.load(from: preferences)
+        self.statsScope = StatsScope.load(from: preferences)
         self.isInsideAgentSession = ProcessInfo.processInfo.environment["ANTIGRAVITY_AGENT"] == "1"
         let rawVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String
         let trimmed = rawVersion?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
@@ -178,6 +191,46 @@ public final class AppState {
         quotaByAlias = updated
     }
 
+    @discardableResult
+    public func reconcileAccountMetadata(from quotaAccounts: [AccountQuota]) -> Bool {
+        guard !accounts.isEmpty, !quotaAccounts.isEmpty else { return false }
+        let byAlias = Dictionary(uniqueKeysWithValues: quotaAccounts.map { ($0.alias, $0) })
+        var updated = accounts
+        var changed = false
+        for idx in updated.indices {
+            let acct = updated[idx]
+            guard let q = byAlias[acct.alias] else { continue }
+            let nextTier: AccountTier
+            let nextLabel: String
+            let nextSource: String
+            if q.tier != .unknown {
+                nextTier = q.tier
+                nextLabel = q.tierLabel
+                nextSource = q.tierSource
+            } else {
+                nextTier = acct.tier
+                nextLabel = acct.tierLabel
+                nextSource = acct.tierSource
+            }
+            let reconciled = acct.reconcilingMetadata(
+                tier: nextTier,
+                tierLabel: nextLabel,
+                tierSource: nextSource,
+                note: q.note,
+                disabled: q.disabled
+            )
+            if reconciled != acct {
+                updated[idx] = reconciled
+                changed = true
+            }
+        }
+        if changed {
+            accounts = updated
+            accountsVersion &+= 1
+        }
+        return changed
+    }
+
     public func clearBanner() {
         bannerMessage = nil
         bannerIsError = false
@@ -189,20 +242,35 @@ public final class AppState {
             bannerIsError = true
             return
         }
+        refreshGeneration &+= 1
+        let gen = refreshGeneration
+        inFlightRefreshes += 1
         isLoading = true
-        defer { isLoading = false }
+        defer {
+            inFlightRefreshes = max(0, inFlightRefreshes - 1)
+            isLoading = inFlightRefreshes > 0
+        }
 
+        let startAccountsVersion = accountsVersion
         do {
             async let acctsTask = runner.listAccounts()
             async let hostsTask = runner.listHosts()
             async let statusTask = runner.allStatus()
 
-            let (newAccounts, newHostsResp, rawStatuses) = try await (acctsTask, hostsTask, statusTask)
-            accounts = newAccounts
-            reconcileQuotaMetadata(from: newAccounts)
-            configuredHosts = newHostsResp.hosts
-            configPath = newHostsResp.configPath
-            selfHostName = newHostsResp.selfHost
+            let (newAccounts, newHostsResp) = try await (acctsTask, hostsTask)
+            if gen == refreshGeneration {
+                if accountsVersion == startAccountsVersion || accounts.isEmpty {
+                    accounts = newAccounts
+                    accountsVersion &+= 1
+                    reconcileQuotaMetadata(from: newAccounts)
+                }
+                configuredHosts = newHostsResp.hosts
+                configPath = newHostsResp.configPath
+                selfHostName = newHostsResp.selfHost
+            }
+
+            let rawStatuses = try await statusTask
+            guard gen == refreshGeneration else { return }
             hostStatuses = mergeHostStatuses(previous: hostStatuses, incoming: rawStatuses)
             lastUpdated = Date()
 
@@ -214,6 +282,7 @@ public final class AppState {
                 clearBanner()
             }
         } catch {
+            guard gen == refreshGeneration else { return }
             // Preserve previously displayed state on refresh error.
             bannerMessage = error.localizedDescription
             bannerIsError = true
@@ -330,6 +399,17 @@ public final class AppState {
 
         do {
             let meta = try await runner.updateMeta(alias: alias, note: note, disabled: disabled, tier: tier)
+            var foundAccount = false
+            if let idx = accounts.firstIndex(where: { $0.alias == alias }) {
+                accounts[idx] = accounts[idx].reconcilingMetadata(
+                    tier: meta.tier,
+                    tierLabel: meta.tierLabel,
+                    tierSource: meta.tierSource,
+                    note: meta.note,
+                    disabled: meta.disabled
+                )
+                foundAccount = true
+            }
             if let existing = quotaByAlias[alias] {
                 quotaByAlias[alias] = existing.reconcilingMetadata(
                     tier: meta.tier,
@@ -339,9 +419,18 @@ public final class AppState {
                     disabled: meta.disabled
                 )
             }
+            accountsVersion &+= 1
+            metaMutationVersion &+= 1
             bannerMessage = language == .zhHant ? "已更新 \(alias) 設定。" : "Updated settings for \(alias)."
             bannerIsError = false
-            await refreshAll()
+            if !foundAccount {
+                let expectedVer = accountsVersion
+                if let refreshed = try? await runner.listAccounts(), accountsVersion == expectedVer {
+                    accounts = refreshed
+                    accountsVersion &+= 1
+                    reconcileQuotaMetadata(from: refreshed)
+                }
+            }
         } catch {
             bannerMessage = error.localizedDescription
             bannerIsError = true
@@ -377,7 +466,11 @@ public final class AppState {
         }
     }
 
-    public func loadLocalStats(days: StatsWindow? = nil, force: Bool = false) async {
+    public func loadLocalStats(
+        days: StatsWindow? = nil,
+        scope: StatsScope? = nil,
+        force: Bool = false
+    ) async {
         guard let runner else {
             statsError = CLIError.cliNotFound.localizedDescription
             return
@@ -386,18 +479,33 @@ public final class AppState {
         if let days {
             statsWindow = days
         }
-        if statsLoading { return }
-        if !force, let existing = statsReport, existing.days == targetWindow.cliValue {
+        let targetScope = scope ?? statsScope
+        if let scope {
+            statsScope = scope
+        }
+        if !force,
+           !statsLoading,
+           let existing = statsReport,
+           existing.days == targetWindow.cliValue,
+           existing.scope == targetScope.cliValue
+        {
             return
         }
+
+        statsRequestID &+= 1
+        let reqID = statsRequestID
         statsLoading = true
         statsError = nil
-        defer { statsLoading = false }
 
         do {
-            statsReport = try await runner.localStats(days: targetWindow)
+            let report = try await runner.localStats(days: targetWindow, allHosts: targetScope == .allHosts)
+            guard reqID == statsRequestID else { return }
+            statsReport = report
+            statsLoading = false
         } catch {
+            guard reqID == statsRequestID else { return }
             statsError = error.localizedDescription
+            statsLoading = false
         }
     }
 
@@ -442,6 +550,10 @@ public final class AppState {
 
         do {
             try await runner.removeAccount(exact: alias, allHosts: allHosts)
+            quotaByAlias.removeValue(forKey: alias)
+            accounts.removeAll { $0.alias == alias }
+            accountsVersion &+= 1
+            metaMutationVersion &+= 1
             bannerMessage = "Removed saved account \(alias)."
             bannerIsError = false
             await refreshAll()
@@ -500,13 +612,26 @@ public final class AppState {
         quotaLoading = true
         defer { quotaLoading = false }
 
+        let startMetaVersion = metaMutationVersion
         do {
             let report = try await runner.quota(refresh: force)
             var next: [String: AccountQuota] = [:]
             for acct in report.accounts {
                 next[acct.alias] = acct
             }
-            quotaByAlias = next
+            if metaMutationVersion == startMetaVersion {
+                quotaByAlias = next
+                reconcileAccountMetadata(from: report.accounts)
+            } else {
+                // Preserve newer local metadata mutations (updateAccountMeta / removeAccount) made while quota was in flight.
+                let validAliases = Set(accounts.map(\.alias))
+                var merged: [String: AccountQuota] = [:]
+                for (alias, q) in next where validAliases.isEmpty || validAliases.contains(alias) {
+                    merged[alias] = q
+                }
+                quotaByAlias = merged
+                reconcileQuotaMetadata(from: accounts)
+            }
             quotaUpdated = Date()
         } catch {
             bannerMessage = error.localizedDescription

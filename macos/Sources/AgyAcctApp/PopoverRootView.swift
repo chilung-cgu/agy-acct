@@ -967,35 +967,45 @@ struct PopoverRootView: View {
     private func accountQuotaView(alias: String, now: Date) -> some View {
         if let quota = state.quotaByAlias[alias] {
             if quota.ok || quota.stale {
+                let hasVisibleBuckets = quota.groups.contains { group in
+                    group.sharedBuckets.contains { state.quotaWindowFocus.matches(window: $0.window) }
+                        || group.dedicatedBuckets.contains { state.quotaWindowFocus.matches(window: $0.window) }
+                }
                 VStack(alignment: .leading, spacing: 3) {
-                    ForEach(quota.groups) { group in
-                        let filteredShared = group.sharedBuckets.filter { state.quotaWindowFocus.matches(window: $0.window) }
-                        let filteredDedicated = group.dedicatedBuckets.filter { state.quotaWindowFocus.matches(window: $0.window) }
+                    if !hasVisibleBuckets && state.quotaWindowFocus == .fiveHour {
+                        Text(l10n.noFiveHourWindow)
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    } else {
+                        ForEach(quota.groups) { group in
+                            let filteredShared = group.sharedBuckets.filter { state.quotaWindowFocus.matches(window: $0.window) }
+                            let filteredDedicated = group.dedicatedBuckets.filter { state.quotaWindowFocus.matches(window: $0.window) }
 
-                        if !filteredShared.isEmpty {
-                            HStack(spacing: 6) {
-                                Text(group.shortName)
-                                    .font(.caption2.weight(.medium))
-                                    .foregroundStyle(.secondary)
-                                    .frame(width: 64, alignment: .leading)
-                                    .lineLimit(1)
+                            if !filteredShared.isEmpty {
+                                HStack(spacing: 6) {
+                                    Text(group.shortName)
+                                        .font(.caption2.weight(.medium))
+                                        .foregroundStyle(.secondary)
+                                        .frame(width: 64, alignment: .leading)
+                                        .lineLimit(1)
 
-                                ForEach(filteredShared) { bucket in
-                                    bucketBadge(bucket, fetchedAt: quota.fetchedDate, now: now)
+                                    ForEach(filteredShared) { bucket in
+                                        bucketBadge(bucket, fetchedAt: quota.fetchedDate, now: now)
+                                    }
                                 }
                             }
-                        }
 
-                        if !filteredDedicated.isEmpty {
-                            HStack(spacing: 6) {
-                                Text(filteredDedicated.first?.dedicatedLabel ?? "Dedicated")
-                                    .font(.caption2.weight(.medium))
-                                    .foregroundStyle(.tertiary)
-                                    .frame(width: 64, alignment: .leading)
-                                    .lineLimit(1)
+                            if !filteredDedicated.isEmpty {
+                                HStack(spacing: 6) {
+                                    Text(filteredDedicated.first?.dedicatedLabel ?? "Dedicated")
+                                        .font(.caption2.weight(.medium))
+                                        .foregroundStyle(.tertiary)
+                                        .frame(width: 64, alignment: .leading)
+                                        .lineLimit(1)
 
-                                ForEach(filteredDedicated) { bucket in
-                                    bucketBadge(bucket, fetchedAt: quota.fetchedDate, now: now)
+                                    ForEach(filteredDedicated) { bucket in
+                                        bucketBadge(bucket, fetchedAt: quota.fetchedDate, now: now)
+                                    }
                                 }
                             }
                         }
@@ -1093,7 +1103,21 @@ struct PopoverRootView: View {
 
     private var statsTab: some View {
         VStack(spacing: 10) {
-            HStack(spacing: 8) {
+            HStack(spacing: 6) {
+                Picker("", selection: Binding(
+                    get: { state.statsScope },
+                    set: { newScope in
+                        Task { await state.loadLocalStats(scope: newScope, force: true) }
+                    }
+                )) {
+                    ForEach(StatsScope.allCases) { s in
+                        Text(l10n.statsScopeLabel(s)).tag(s)
+                    }
+                }
+                .labelsHidden()
+                .pickerStyle(.segmented)
+                .frame(maxWidth: 168)
+
                 Picker("", selection: Binding(
                     get: { state.statsWindow },
                     set: { newWindow in
@@ -1149,7 +1173,10 @@ struct PopoverRootView: View {
                 .padding()
                 Spacer()
             } else if let report = state.statsReport {
-                if report.generationsCount == 0 && report.models.isEmpty {
+                let showHostBreakdown = state.statsScope == .allHosts
+                    && !report.hosts.isEmpty
+                    && (report.hosts.count > 1 || report.hosts.contains { $0.status != "ok" })
+                if report.generationsCount == 0 && report.models.isEmpty && !showHostBreakdown {
                     Spacer()
                     ContentUnavailableView(
                         l10n.statsEmptyTitle,
@@ -1164,7 +1191,7 @@ struct PopoverRootView: View {
                                 statMetricCard(
                                     title: l10n.statsTotalTokens,
                                     value: formatCompactTokenCount(report.totalTokens),
-                                    subtitle: "In \(formatCompactTokenCount(report.totalInputTokens)) · Out \(formatCompactTokenCount(report.totalOutputTokens)) · Cache \(formatCompactTokenCount(report.totalCacheReadTokens))"
+                                    subtitle: "In \(formatCompactTokenCount(report.totalInputTokens)) · Out \(formatCompactTokenCount(report.totalOutputTokens))\nCache \(formatCompactTokenCount(report.totalCacheReadTokens))"
                                 )
                                 statMetricCard(
                                     title: l10n.statsCacheHit,
@@ -1181,6 +1208,55 @@ struct PopoverRootView: View {
                                     value: report.medianTokPerSec.map { String(format: "%.1f tok/s", $0) } ?? "–",
                                     subtitle: l10n.statsMetaLine(conversations: report.conversationsScanned, generations: report.generationsCount)
                                 )
+                            }
+
+                            if showHostBreakdown {
+                                VStack(alignment: .leading, spacing: 6) {
+                                    Text(l10n.statsByHost)
+                                        .font(.subheadline.weight(.semibold))
+
+                                    ForEach(report.hosts) { hrow in
+                                        HStack(spacing: 6) {
+                                            VStack(alignment: .leading, spacing: 1) {
+                                                Text(hrow.host)
+                                                    .font(.caption.weight(.semibold))
+                                                    .lineLimit(1)
+                                                if !hrow.dedupedAliases.isEmpty {
+                                                    Text("= " + hrow.dedupedAliases.joined(separator: ", "))
+                                                        .font(.system(size: 9))
+                                                        .foregroundStyle(.secondary)
+                                                        .lineLimit(1)
+                                                }
+                                            }
+                                            Spacer(minLength: 4)
+                                            if hrow.status == "ok" || hrow.status == "cached" {
+                                                Text(formatCompactTokenCount(hrow.totalTokens))
+                                                    .font(.caption2.monospacedDigit())
+                                                    .foregroundStyle(.secondary)
+                                            }
+                                            Text(l10n.statsHostStatusBadge(hrow.status))
+                                                .font(.system(size: 9, weight: .medium))
+                                                .padding(.horizontal, 5)
+                                                .padding(.vertical, 1)
+                                                .background(Capsule().fill(statsHostStatusColor(hrow.status).opacity(0.16)))
+                                                .foregroundStyle(statsHostStatusColor(hrow.status))
+                                        }
+                                        .padding(.vertical, 2)
+                                        if hrow.id != report.hosts.last?.id {
+                                            Divider()
+                                        }
+                                    }
+
+                                    if report.hosts.contains(where: { $0.status == "needs_script_sync" }) {
+                                        Text(l10n.statsNeedsSyncHint)
+                                            .font(.caption2)
+                                            .foregroundStyle(.orange)
+                                            .fixedSize(horizontal: false, vertical: true)
+                                            .padding(.top, 2)
+                                    }
+                                }
+                                .padding(10)
+                                .background(cardBackground)
                             }
 
                             if !report.models.isEmpty {
@@ -1224,7 +1300,7 @@ struct PopoverRootView: View {
                                 .background(cardBackground)
                             }
 
-                            Text(l10n.statsFooterNote)
+                            Text(l10n.statsFooterNote(allHosts: state.statsScope == .allHosts))
                                 .font(.caption2)
                                 .foregroundStyle(.secondary)
                                 .fixedSize(horizontal: false, vertical: true)
@@ -1237,6 +1313,15 @@ struct PopoverRootView: View {
                 ProgressView()
                 Spacer()
             }
+        }
+    }
+
+    private func statsHostStatusColor(_ status: String) -> Color {
+        switch status {
+        case "ok": return .green
+        case "cached": return .secondary
+        case "needs_script_sync": return .orange
+        default: return .red
         }
     }
 
@@ -1253,10 +1338,10 @@ struct PopoverRootView: View {
             Text(subtitle)
                 .font(.system(size: 10))
                 .foregroundStyle(.secondary)
-                .lineLimit(1)
-                .truncationMode(.tail)
+                .lineLimit(2)
+                .fixedSize(horizontal: false, vertical: true)
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .padding(9)
         .background(cardBackground)
     }
